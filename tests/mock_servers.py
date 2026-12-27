@@ -256,6 +256,11 @@ class LlmHandler(BaseHandler):
                 'venice_parameters': req.get('venice_parameters'),
                 'reasoning_effort': req.get('reasoning_effort'),
                 'temperature': req.get('temperature'),
+                # v1.3.4: 고급 샘플링 파라미터 (미전송이면 None)
+                'top_p': req.get('top_p'),
+                'frequency_penalty': req.get('frequency_penalty'),
+                'presence_penalty': req.get('presence_penalty'),
+                'seed': req.get('seed'),
                 'stream_options': req.get('stream_options'),
                 'has_reasoning_field': any(('reasoning_content' in m or 'reasoning' in m) for m in messages),
                 'msg_keys': [sorted(m.keys()) for m in messages],
@@ -384,6 +389,9 @@ class LlmHandler(BaseHandler):
             return
 
     def _scenario(self, last_user, tool_count, last_tool, last_user_images=0):
+        # ── v1.3.4 시나리오 ──
+        if 'AGENT: run sandbox' in last_user:
+            return ('HTML 미리보기 코드야.\n\n```html\n<!doctype html>\n<html><body style="margin:0;display:grid;place-items:center;height:100vh;background:#eef">\n  <h1 id="hi">Hello Sandbox</h1>\n  <script>document.getElementById("hi").textContent = "Hello Sandbox " + (6 * 7);</script>\n</body></html>\n```\n\n끝.'), []
         # ── v1.3.3 시나리오 ──
         if 'AGENT: bare url' in last_user:
             return ('자세한 변경 내용은 https://github.com/gukiya123-ship-it/code-studio/commit/425e277 에서 확인할 수 있어요.\n'
@@ -742,6 +750,7 @@ BRANCH_HEADS = {}   # 'repo::branch' -> head sha
 TREES = {}          # POST /git/trees -> sha: entries
 PULLS = []          # POST /pulls로 만든 PR 모록 (repo 포함)
 PR_NEXT = [101]     # 다음 PR 번호
+RERUN = {}          # v1.3.4: POST actions/runs/{id}/rerun → {'run_id': int, 'polls': int}
 
 
 def _listing_for(files, shas, path):
@@ -931,7 +940,18 @@ class GhHandler(BaseHandler):
         if m:
             q = parse_qs(u.query)
             per = int((q.get('per_page') or ['10'])[0])
-            runs = list(RUNS)
+            runs = [dict(r) for r in RUNS]
+            if RERUN.get('run_id'):
+                # v1.3.4: 재실행된 실행의 상태 폴링 시나리오 (1회 queued → 2회 in_progress → 3회 완료 success)
+                RERUN['polls'] = RERUN.get('polls', 0) + 1
+                for rr in runs:
+                    if rr['id'] == RERUN['run_id']:
+                        if RERUN['polls'] <= 1:
+                            rr['status'] = 'queued'; rr['conclusion'] = None
+                        elif RERUN['polls'] == 2:
+                            rr['status'] = 'in_progress'; rr['conclusion'] = None
+                        else:
+                            rr['status'] = 'completed'; rr['conclusion'] = 'success'
             if NEW_RUN:
                 NEW_RUN['polls'] = NEW_RUN.get('polls', 0) + 1
                 runs.insert(0, self._new_run_obj())
@@ -1241,6 +1261,15 @@ class GhHandler(BaseHandler):
             PULLS.append(dict(pr, repo=repo))
             self._log('POST', path, {'title': title, 'head': head, 'base': base})
             self._json(201, pr)
+            return
+        # v1.3.4: Actions 실행 재실행
+        m = re.match(r'^/repos/([^/]+/[^/]+)/actions/runs/(\d+)/rerun$', path)
+        if m:
+            repo, rid = m.group(1), int(m.group(2))
+            self._log('POST', path, {'run_id': rid, 'repo': repo})
+            RERUN['run_id'] = rid
+            RERUN['polls'] = 0
+            self._send(201, '', 'application/json; charset=utf-8')
             return
         self._json(404, {'message': 'Not Found'})
 

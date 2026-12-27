@@ -227,6 +227,10 @@ def main():
         check('빈 화면 인사말 보임', page.is_visible('#welcome'))
         st0 = page.evaluate("() => window.CS_APP.getState()")
         check('기본 라운드 한도 = 무제한(0)', st0['maxRounds'] == 0, json.dumps(st0, ensure_ascii=False)[:200])
+        # v1.3.4: 커밋 전 확인 기본 OFF · 일일 비용 한도 기본 $5.00
+        check('기본 커밋 전 확인 OFF · 마이그레이션 플래그 완료', st0['confirmWrite'] is False and st0['confirmWriteAutoOffV134'] is True, json.dumps({k: st0[k] for k in ('confirmWrite', 'confirmWriteAutoOffV134')}))
+        check('기본 일일 비용 한도 $5.00 (Venice $5 충전액) · 상향 플래그 완료', st0['dailyLimitUsd'] == 5 and st0['dailyLimitRaisedV134'] is True, json.dumps({k: st0[k] for k in ('dailyLimitUsd', 'dailyLimitRaisedV134')}))
+        check('기본 다크 테마 · 전역 메모리 ON · 스니펫 0 · 음성 자동 전송 OFF', st0['theme'] == 'dark' and st0['memoriesOn'] is True and st0['memories'] == [] and st0['snippets'] == [] and st0['voiceAutoSend'] is False, json.dumps({k: st0[k] for k in ('theme', 'memoriesOn', 'memories', 'voiceAutoSend')}, ensure_ascii=False))
         pm0 = placeholder_metrics(page)
         check('플레이스홀더 "요청을 입력하세요" 한 줄 표시(넘침 0)', pm0['ph'] == '요청을 입력하세요' and pm0['textW'] <= pm0['contentW'] - 0.5 and pm0['rows'] == 1 and pm0['height'] <= pm0['lineH'] + pm0['pt'] + pm0['pb'] + 2, json.dumps(pm0, ensure_ascii=False))
         pv = page.evaluate("""() => {
@@ -245,7 +249,7 @@ def main():
           const keys = await caches.keys();
           return { scope: reg.scope, active: !!(reg.active), keys };
         }""")
-        check('서비스 워커 활성화 + 캐시 code-studio-v1.3.3', sw_ready['active'] and 'code-studio-v1.3.3' in sw_ready['keys'], json.dumps(sw_ready))
+        check('서비스 워커 활성화 + 캐시 code-studio-v1.3.4', sw_ready['active'] and 'code-studio-v1.3.4' in sw_ready['keys'], json.dumps(sw_ready))
         sw_fetch = page.evaluate("""async () => {
           const r = await fetch('./sw.js'); const m = await fetch('./manifest.webmanifest');
           const mj = await m.json();
@@ -268,7 +272,11 @@ def main():
         check('Venice 기본 모델 선택됨', page.input_value('#setModel') == 'deepseek-v4-1-flash-1214-unrestricted')
         rc_txt = page.locator('#roundChips .chip').all_inner_texts()
         check('설정: 라운드 한도 칩(무제한·8·15·25·50) · 기본 무제한 선택', rc_txt == ['무제한', '8라운드', '15라운드', '25라운드', '50라운드'] and page.locator('#roundChips .chip.on').inner_text() == '무제한', str(rc_txt))
-        check('커밋 전 확인 기본 ON', page.is_checked('#setConfirmWrite'))
+        check('커밋 전 확인 기본 OFF (확인 없이 바로 커밋)', page.is_checked('#setConfirmWrite') is False)
+        check('기본 일일 한도 입력칸 = 5', page.input_value('#setDailyLimit') == '5', page.input_value('#setDailyLimit'))
+        # v1.3.4 이후 레거시 테스트는 확인 카드 흐름을 검증하므로 여기서 ON으로 켜 둔다 — ON 선택은 저장돼야 한다
+        page.check('#setConfirmWrite')
+        check('확인 토글 ON → 저장 유지 (이후 마이그레이션이 덮어쓰지 않음)', page.evaluate("() => window.CS_APP.getState().confirmWrite") is True and page.evaluate("() => JSON.parse(localStorage.getItem('codeStudio.settings.v1')).gh.confirmWrite") is True)
         check('Venice 옵션 표시 · 기본 시스템 프롬프트 끄기 ON', page.is_visible('#veniceOpts') and page.is_checked('#setVeniceNoSys') and page.input_value('#setVeniceMaxTokens') == '16384')
         tok = page.evaluate("""() => { const a = document.getElementById('tokenIssueLink'); const box = a.parentElement;
           return { href: a.href, target: a.target, text: a.textContent, hint: box.innerText };
@@ -299,7 +307,7 @@ def main():
         check('프리셋 라벨 Custom', page.inner_text('#presetLabel') == 'Custom')
 
         page.fill('#setGhPat', GH_PAT)
-        page.click('#settingsOverlay details.adv summary')
+        page.locator('#settingsOverlay details.adv summary', has_text='GitHub API 주소').click()
         page.fill('#setGhApiBase', GH_BASE)
         page.press('#setGhApiBase', 'Tab')
         check('GitHub API 주소 설정', page.input_value('#setGhApiBase') == GH_BASE, page.input_value('#setGhApiBase'))
@@ -658,8 +666,8 @@ def main():
         page.wait_for_selector('#settingsOverlay.open')
         page.click('#btnCheckUpdate')
         page.wait_for_function("() => document.querySelector('#updateStatus').textContent.includes('최신 버전')", timeout=8000)
-        check('업데이트 확인 → 최신 버전 안내', 'v1.3.3' in page.inner_text('#updateStatus'), page.inner_text('#updateStatus'))
-        check('정보 섹션 버전', page.inner_text('#aboutVersion') == 'v1.3.3')
+        check('업데이트 확인 → 최신 버전 안내', 'v1.3.4' in page.inner_text('#updateStatus'), page.inner_text('#updateStatus'))
+        check('정보 섹션 버전', page.inner_text('#aboutVersion') == 'v1.3.4')
         page.click('#settingsOverlay .sheet-foot [data-close="settings"]')
 
         # ───────────────── 13. 오프라인 캐시
@@ -879,9 +887,9 @@ def main():
         u0 = page.evaluate("() => JSON.parse(localStorage.getItem('codeStudio.usage.v1'))")
         check('usage 토큰 × 단가로 오늘/누적 비용 누적', u0 and u0['todayUsd'] > 0 and u0['totalUsd'] > 0 and u0['calls'] > 0, json.dumps(u0))
         foot = page.inner_text('#composerFoot')
-        check('하단바에 오늘/이 대화/한도 표시', '오늘 $' in foot and '이 대화 $' in foot and '한도 $0.50' in foot, foot)
+        check('하단바에 오늘/이 대화/한도 표시', '오늘 $' in foot and '이 대화 $' in foot and '한도 $5.00' in foot, foot)
         page.click('#btnSettings'); page.wait_for_selector('#settingsOverlay.open')
-        check('설정 비용 섹션 표시(오늘/누적/이 대화 · 한도 0.5)', page.inner_text('#costToday') != '$0.0000' and page.input_value('#setDailyLimit') == '0.5', page.inner_text('#costToday') + ' / ' + page.input_value('#setDailyLimit'))
+        check('설정 비용 섹션 표시(오늘/누적/이 대화 · 한도 5)', page.inner_text('#costToday') != '$0.0000' and page.input_value('#setDailyLimit') == '5', page.inner_text('#costToday') + ' / ' + page.input_value('#setDailyLimit'))
         page.fill('#setDailyLimit', '0.00001')
         page.click('#settingsOverlay .sheet-foot [data-close="settings"]'); page.wait_for_selector('#settingsOverlay', state='hidden')
         reset_log()
@@ -1100,20 +1108,20 @@ def main():
         # ═════════════════ v1.3.2 신규 기능 ═════════════════
         import re as _re
         import base64 as _b64p
-        # ───────────────── 26. v1.3.3 버전 표기 통일 ─────────────────
-        print('[26] v1.3.3 버전 표기')
-        check('앱 버전 1.3.3', page.evaluate("() => window.CS_APP.version") == '1.3.3', str(page.evaluate("() => window.CS_APP.version")))
-        check('하단바 버전 v1.3.3', 'v1.3.3' in page.inner_text('#composerFoot'), page.inner_text('#composerFoot'))
+        # ───────────────── 26. v1.3.4 버전 표기 통일 ─────────────────
+        print('[26] v1.3.4 버전 표기')
+        check('앱 버전 1.3.4', page.evaluate("() => window.CS_APP.version") == '1.3.4', str(page.evaluate("() => window.CS_APP.version")))
+        check('하단바 버전 v1.3.4', 'v1.3.4' in page.inner_text('#composerFoot'), page.inner_text('#composerFoot'))
         ver = page.evaluate("""async () => {
           const files = ['sw.js', 'index.html', 'app.js', 'presets.js', 'templates.js', 'styles.css', 'github.js'];
           const out = {};
-          for (const f of files) { const r = await fetch('./' + f + '?v=1.3.3'); out[f] = { status: r.status, text: await r.text() }; }
+          for (const f of files) { const r = await fetch('./' + f + '?v=1.3.4'); out[f] = { status: r.status, text: await r.text() }; }
           return out;
         }""")
-        check('sw.js v1.3.3 · cache code-studio-v1.3.3 · templates.js 캐시', "const VERSION = 'v1.3.3'" in ver['sw.js']['text'] and "const CACHE = 'code-studio-' + VERSION" in ver['sw.js']['text'] and "templates.js?v=1.3.3" in ver['sw.js']['text'] and "app.js?v=1.3.3" in ver['sw.js']['text'], ver['sw.js']['text'][:120])
-        check('index.html ?v=1.3.3 + templates.js 로드', all(('?v=1.3.3' in ver['index.html']['text']) for _ in [0]) and 'styles.css?v=1.3.3' in ver['index.html']['text'] and 'templates.js?v=1.3.3' in ver['index.html']['text'] and 'v1.3.3' in ver['index.html']['text'])
-        check('app.js 헤더 v1.3.3 · presets.js APP_VERSION 1.3.3', ver['app.js']['text'].startswith('/* Code Studio v1.3.3') and "var APP_VERSION = '1.3.3'" in ver['presets.js']['text'])
-        check('templates.js v1.3.3 템플릿(CS.templates · build-apk-drive.yml)', 'CS.templates' in ver['templates.js']['text'] and 'build-apk-drive.yml' in ver['templates.js']['text'] and 'skipWaiting' in ver['templates.js']['text'])
+        check('sw.js v1.3.4 · cache code-studio-v1.3.4 · templates.js 캐시', "const VERSION = 'v1.3.4'" in ver['sw.js']['text'] and "const CACHE = 'code-studio-' + VERSION" in ver['sw.js']['text'] and "templates.js?v=1.3.4" in ver['sw.js']['text'] and "app.js?v=1.3.4" in ver['sw.js']['text'], ver['sw.js']['text'][:120])
+        check('index.html ?v=1.3.4 + templates.js 로드', all(('?v=1.3.4' in ver['index.html']['text']) for _ in [0]) and 'styles.css?v=1.3.4' in ver['index.html']['text'] and 'templates.js?v=1.3.4' in ver['index.html']['text'] and 'v1.3.4' in ver['index.html']['text'])
+        check('app.js 헤더 v1.3.4 · presets.js APP_VERSION 1.3.4', ver['app.js']['text'].startswith('/* Code Studio v1.3.4') and "var APP_VERSION = '1.3.4'" in ver['presets.js']['text'])
+        check('templates.js v1.3.4 템플릿(CS.templates · build-apk-drive.yml)', 'CS.templates' in ver['templates.js']['text'] and 'build-apk-drive.yml' in ver['templates.js']['text'] and 'skipWaiting' in ver['templates.js']['text'])
 
         # ───────────────── 27. 백업 내보내기 / 불러오기 (키·PAT 제외) ─────────────────
         print('[27] 백업 · 복원 (JSON · 키·PAT 제외)')
@@ -2462,7 +2470,7 @@ def main():
           for (const [p, c] of arg.files) await window.CS.github.writeFile(cfg, { repo: arg.repo, path: p, content: c, message: 'test: pin setup ' + p });
         }""", {'base': GH_BASE, 'repo': REPO, 'files': [['pin/p1.txt', 'P1\n'], ['pin/p2.txt', 'P2\n'], ['pin/p3.txt', 'P3\n'], ['pin/big.txt', 'B' * 9000], ['pin/b1.txt', '1' * 7000], ['pin/b2.txt', '2' * 7000], ['pin/b3.txt', '3' * 7000], ['pin/b4.txt', '4' * 7000]]})
         page.evaluate("() => { const p = JSON.parse(localStorage.getItem('codeStudio.projects.v1') || '{}'); for (const k in p) delete p[k].pins; localStorage.setItem('codeStudio.projects.v1', JSON.stringify(p)); }")
-        page.reload(wait_until='load'); page.wait_for_selector('#composerFoot'); page.wait_for_function("() => window.CS_APP && window.CS_APP.version === '1.3.3'")
+        page.reload(wait_until='load'); page.wait_for_selector('#composerFoot'); page.wait_for_function("() => window.CS_APP && window.CS_APP.version === '1.3.4'")
         check('핀 없을 때 핀 바 숨김', page.evaluate("() => document.getElementById('pinBar').hidden") is True)
         page.click('#btnGithub'); page.wait_for_selector('#githubOverlay.open')
         page.wait_for_selector('#ghFileList .gh-row', timeout=8000)
@@ -2623,6 +2631,504 @@ def main():
         page.click("#ghTabFiles"); page.wait_for_timeout(150)
         page.click('#githubOverlay .sheet-head [data-close="github"]'); page.wait_for_selector('#githubOverlay', state='hidden')
         _open_set(); page.check('#setConfirmWrite'); _close_set()
+
+        # ═════════════════ v1.3.4 신규 기능 ═════════════════
+        # ───────────────── 55. 전역 메모리 (기억해 줘: 자동 저장 + 관리 시트 + 시스템 프롬프트 첨부 + 백업) ─────────────────
+        print('[55] v1.3.4 전역 메모리 (기억해 줘: 자동 저장 · 설정 관리 · 시스템 프롬프트 자동 첨부 · 백업/복원)')
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log()
+        mem1 = '나는 CPA 시험 준비 중이고 답변은 짧게 해줘'
+        send(page, '기억해 줘: ' + mem1)
+        toast_mem = page.inner_text('#toast')
+        wait_text(page, '스트리밍 응답이야', timeout=15000); wait_idle(page)
+        st_m1 = page.evaluate("() => window.CS_APP.getState()")
+        check('“기억해 줘: …” 전송 → settings.memories 저장 + “메모리에 저장했어요” 토스트', st_m1['memories'] == [mem1] and '메모리에 저장했어요' in toast_mem and page.evaluate("() => JSON.parse(localStorage.getItem('codeStudio.settings.v1')).memories") == [mem1], f'{toast_mem} / {st_m1["memories"]}')
+        lg_m1 = log()['llm'][-1]
+        check('메모리 1개 이상 + ON → 시스템 프롬프트에 [전역 메모리] 자동 첨부', '[전역 메모리 · 1개]' in lg_m1['system_tail'] and mem1 in lg_m1['system_tail'] and '[/전역 메모리]' in lg_m1['system_tail'], lg_m1['system_tail'][-200:])
+        reset_log()
+        send(page, '기억해줘: ' + mem1)   # 공백 없는 “기억해줘:” + 같은 내용(중복)
+        wait_text(page, '스트리밍 응답이야', timeout=15000); wait_idle(page)
+        check('“기억해줘:” 형식도 인식 · 같은 내용은 중복 제거(1개 유지)', page.evaluate("() => window.CS_APP.getState().memories") == [mem1], str(page.evaluate("() => window.CS_APP.getState().memories")))
+        mem2 = '저장소는 항상 main 브랜치에 커밋해'
+        send(page, '기억해 줘: ' + mem2)
+        wait_text(page, '스트리밍 응답이야', timeout=15000); wait_idle(page)
+        check('메모리 2번째 추가', page.evaluate("() => window.CS_APP.getState().memories") == [mem1, mem2], str(page.evaluate("() => window.CS_APP.getState().memories")))
+        send(page, '기억해 줘 이건 콜론이 없어서 저장되면 안 돼')
+        wait_text(page, '스트리밍 응답이야', timeout=15000); wait_idle(page)
+        check('“기억해 줘:”(콜론) 없는 문장은 저장하지 않음', page.evaluate("() => window.CS_APP.getState().memories") == [mem1, mem2], str(page.evaluate("() => window.CS_APP.getState().memories")))
+        # 설정 › 전역 메모리 관리 UI
+        _open_set()
+        page.locator('#memorySec').scroll_into_view_if_needed()
+        mem_txt = page.inner_text('#memorySec')
+        check('설정 › 전역 메모리 섹션: 토글 ON · 2/50 · 목록 2개 · 자동 저장 안내', '전역 메모리' in mem_txt and page.is_checked('#setMemoriesOn') and page.inner_text('#memoryCount') == '2/50' and page.locator('#memoryList .mem-item').count() == 2 and mem1 in mem_txt and mem2 in mem_txt and '기억해 줘: 내용' in mem_txt, mem_txt[:200])
+        page.fill('#memoryInput', '답변엔 항상 이모지를 빼줘')
+        page.click('#btnMemoryAdd')
+        check('수동 추가 → 3개 저장 · 입력칸 비움 · 카운트 3/50', page.evaluate("() => window.CS_APP.getState().memories") == [mem1, mem2, '답변엔 항상 이모지를 빼줘'] and page.input_value('#memoryInput') == '' and page.inner_text('#memoryCount') == '3/50' and page.locator('#memoryList .mem-item').count() == 3, str(page.evaluate("() => window.CS_APP.getState().memories")))
+        page.screenshot(path=os.path.join(ART, 'test-32-settings-memory.png'))
+        check_layout(page, '전역 메모리 설정')
+        page.click('#memoryList [data-memory-del="0"]')
+        check('개별 삭제(✕) → 첫 메모리 제거 · 2개 · 토스트', page.evaluate("() => window.CS_APP.getState().memories") == [mem2, '답변엔 항상 이모지를 빼줘'] and '메모리를 삭제했어요' in page.inner_text('#toast'), page.inner_text('#toast'))
+        # 백업 JSON에 새 설정 포함 확인 (내보내기)
+        page.locator('#backupSec').scroll_into_view_if_needed()
+        with page.expect_download() as dl_m:
+            page.click('#btnBackupExport')
+        bk_v134 = os.path.join(ART, 'backup-v134.json')
+        dl_m.value.save_as(bk_v134)
+        bj_m = json.loads(open(bk_v134, encoding='utf-8').read())
+        check('백업 JSON에 memories · memoriesOn · theme · sampling · snippets · voiceAutoSend 포함 (키 없음)', bj_m['settings'].get('memories') == [mem2, '답변엔 항상 이모지를 빼줘'] and bj_m['settings'].get('memoriesOn') is True and bj_m['settings'].get('theme') == 'dark' and isinstance(bj_m['settings'].get('sampling'), dict) and isinstance(bj_m['settings'].get('snippets'), list) and bj_m['settings'].get('voiceAutoSend') is False and 'apiKeys' not in bj_m['settings'] and 'pat' not in bj_m['settings'].get('gh', {}), str(list(bj_m['settings'].keys())))
+        # OFF → 시스템 프롬프트에서 빠짐
+        page.locator('#memorySec').scroll_into_view_if_needed()
+        page.uncheck('#setMemoriesOn')
+        check('메모리 사용 토글 OFF 저장', page.evaluate("() => window.CS_APP.getState().memoriesOn") is False and page.evaluate("() => JSON.parse(localStorage.getItem('codeStudio.settings.v1')).memoriesOn") is False)
+        _close_set()
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log(); send(page, 'hello stream'); wait_text(page, '스트리밍 응답이야', timeout=15000); wait_idle(page)
+        lg_off = log()['llm'][-1]
+        check('토글 OFF → 메모리가 있어도 시스템 프롬프트에 미첨부', '[전역 메모리' not in (lg_off['system'] + lg_off['system_tail']) and mem2 not in (lg_off['system'] + lg_off['system_tail']), lg_off['system_tail'][-160:])
+        _open_set(); page.locator('#memorySec').scroll_into_view_if_needed(); page.check('#setMemoriesOn'); _close_set()
+        reset_log(); send(page, 'hello stream'); wait_text(page, '스트리밍 응답이야', timeout=15000); wait_idle(page)
+        lg_on = log()['llm'][-1]
+        check('토글 다시 ON → 2개 메모리 모두 첨부', '[전역 메모리 · 2개]' in lg_on['system_tail'] and mem2 in lg_on['system_tail'] and '답변엔 항상 이모지를 빼줘' in lg_on['system_tail'], lg_on['system_tail'][-200:])
+        # 0개면 미첨부: 설정에서 메모리 2개 모두 삭제
+        _open_set()
+        page.locator('#memorySec').scroll_into_view_if_needed()
+        page.click('#memoryList [data-memory-del="0"]')
+        page.click('#memoryList [data-memory-del="0"]')
+        check('메모리 2개 모두 삭제 → 0/50 · 빈 목록 안내', page.evaluate("() => window.CS_APP.getState().memories") == [] and page.inner_text('#memoryCount') == '0/50' and '저장된 메모리가 없어요' in page.inner_text('#memoryList'), page.inner_text('#memoryList')[:100])
+        _close_set()
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log(); send(page, 'hello stream'); wait_text(page, '스트리밍 응답이야', timeout=15000); wait_idle(page)
+        lg_zero = log()['llm'][-1]
+        check('메모리 0개 → [전역 메모리] 미첨부 (토글 ON이어도)', '[전역 메모리' not in (lg_zero['system'] + lg_zero['system_tail']))
+        # 백업 불러오기 → 메모리·토글 복원
+        _open_set()
+        page.locator('#backupSec').scroll_into_view_if_needed()
+        page.set_input_files('#backupInput', bk_v134)
+        page.wait_for_function("() => document.querySelector('#backupHint').textContent.includes('백업 복원 완료')", timeout=5000)
+        st_mr = page.evaluate("() => window.CS_APP.getState()")
+        check('백업 복원 → 메모리 2개 · 메모리 사용 ON 복원', st_mr['memories'] == [mem2, '답변엔 항상 이모지를 빼줘'] and st_mr['memoriesOn'] is True, json.dumps(st_mr['memories'], ensure_ascii=False))
+        _close_set()
+
+        # ───────────────── 56. 대화 Markdown 내보내기 / 공유 ─────────────────
+        print('[56] v1.3.4 대화 Markdown 내보내기 (드로어 ⋯ 메뉴 · Blob 다운로드 · 도구 요약 선택)')
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log(); send(page, 'hello stream'); wait_text(page, '스트리밍 응답이야', timeout=15000); wait_idle(page)
+        page.click('#btnHistory'); page.wait_for_selector('#historyOverlay.open')
+        page.wait_for_selector('#historyList .hist-wrap')
+        first_wrap = page.locator('#historyList .hist-wrap').first
+        check('대화 드로어 각 세션에 ⋯ 메뉴 버튼', page.locator('#historyList .hist-more').count() >= 1 and first_wrap.locator('.hist-more').inner_text() == '⋯')
+        first_wrap.locator('.hist-more').click()
+        page.wait_for_selector('#historyList .hist-menu')
+        menu_txt = page.inner_text('#historyList .hist-menu')
+        check('⋯ 탭 → 메뉴 열림: “Markdown 내보내기” · “도구 요약 포함” 체크 기본 ON', 'Markdown 내보내기' in menu_txt and page.is_checked('#exportToolsChk') and page.evaluate("() => window.CS_APP.getState().histMenu") != '', menu_txt)
+        check('navigator.share 없으면 공유 버튼 숨김 (있으면 노출)', (page.locator('#historyList [data-share-md]').count() == 0) == (not page.evaluate("() => typeof navigator.share === 'function'")), str(page.evaluate("() => typeof navigator.share")))
+        with page.expect_download() as dl_md:
+            page.click('#historyList [data-export-md]')
+        dlv = dl_md.value
+        md_path = os.path.join(ART, 'chat-export.md')
+        dlv.save_as(md_path)
+        md_txt = open(md_path, encoding='utf-8').read()
+        check('Markdown 다운로드: 파일명 code-studio-chat-*.md · text/markdown Blob', dlv.suggested_filename.startswith('code-studio-chat-') and dlv.suggested_filename.endswith('.md'), dlv.suggested_filename)
+        check('내보낸 .md 내용: 제목 · 저장소 · 사용자/어시스턴트 대화', '# ' in md_txt.split('\n')[0] and '- 저장소: ' + REPO in md_txt and '## 👤 사용자' in md_txt and 'hello stream' in md_txt and '## 🤖 어시스턴트' in md_txt and '스트리밍 응답이야' in md_txt, md_txt[:300])
+        check('내보내기 토스트 · lastExport 상태', 'Markdown으로 내보냈어요' in page.inner_text('#toast') and page.evaluate("() => window.CS_APP.getState().lastExport && window.CS_APP.getState().lastExport.filename") == dlv.suggested_filename, page.inner_text('#toast'))
+        # ⋯ 다시 탭 → 메뉴 닫힘
+        first_wrap.locator('.hist-more').click()
+        check('⋯ 다시 탭 → 메뉴 닫힘', page.locator('#historyList .hist-menu').count() == 0)
+        page.click('#historyOverlay .drawer-head [data-close="history"]'); page.wait_for_selector('#historyOverlay', state='hidden')
+        # 도구 요약 포함/제외: 직접 커밋한 대화(도구 호출 있음)로 확인
+        _open_set(); page.uncheck('#setConfirmWrite'); _close_set()
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log(); send(page, 'force write'); wait_text(page, '확인 없이 바로 커밋했어요', timeout=15000); wait_idle(page)
+        page.click('#btnHistory'); page.wait_for_selector('#historyOverlay.open')
+        page.locator('#historyList .hist-wrap').first.locator('.hist-more').click()
+        page.wait_for_selector('#historyList .hist-menu')
+        with page.expect_download() as dl_t1:
+            page.click('#historyList [data-export-md]')
+        p_t1 = os.path.join(ART, 'chat-export-tools.md'); dl_t1.value.save_as(p_t1)
+        md_t1 = open(p_t1, encoding='utf-8').read()
+        check('도구 요약 포함(기본): 🔧 도구 · gh_write_file 요약 줄 포함', '### 🔧 도구' in md_t1 and 'gh_write_file' in md_t1 and '완료' in md_t1, md_t1[:400])
+        page.uncheck('#exportToolsChk')
+        with page.expect_download() as dl_t2:
+            page.click('#historyList [data-export-md]')
+        p_t2 = os.path.join(ART, 'chat-export-notools.md'); dl_t2.value.save_as(p_t2)
+        md_t2 = open(p_t2, encoding='utf-8').read()
+        check('도구 요약 OFF: 도구 줄 없이 사용자/어시스턴트 대화만', '### 🔧 도구' not in md_t2 and 'gh_write_file' not in md_t2 and '확인 없이 바로 커밋했어요' in md_t2 and 'force write' in md_t2, md_t2[:300])
+        page.click('#historyOverlay .drawer-head [data-close="history"]'); page.wait_for_selector('#historyOverlay', state='hidden')
+        _open_set(); page.check('#setConfirmWrite'); _close_set()
+
+        # ───────────────── 57. 답변 읽어주기 (ko-KR TTS) ─────────────────
+        print('[57] v1.3.4 답변 읽어주기 (🔊 듣기 / ⏹ 멈춤 · ko-KR · 마크다운 정리)')
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log(); send(page, 'hello stream'); wait_text(page, '스트리밍 응답이야', timeout=15000); wait_idle(page)
+        page.evaluate("""() => {
+          window.__tts = { spoken: [], cancels: 0, last: null };
+          function FakeU(text) { this.text = text; this.lang = ''; this.rate = 1; this.onend = null; this.onerror = null; }
+          window.SpeechSynthesisUtterance = FakeU;
+          try { Object.defineProperty(window, 'speechSynthesis', { configurable: true, writable: true, value: { speak: function (u) { window.__tts.spoken.push({ text: u.text, lang: u.lang, rate: u.rate }); window.__tts.last = u; }, cancel: function () { window.__tts.cancels++; }, getVoices: function () { return []; } } }); } catch (e) { window.speechSynthesis = { speak: function (u) { window.__tts.spoken.push({ text: u.text, lang: u.lang, rate: u.rate }); window.__tts.last = u; }, cancel: function () { window.__tts.cancels++; } }; }
+        }""")
+        tts_btns = page.locator('#messages .msg.assistant [data-action="speak-answer"]')
+        check('어시스턴트 답변 카드 액션 줄에 “🔊 듣기” 버튼', tts_btns.count() >= 1 and tts_btns.last.inner_text() == '🔊 듣기', str(tts_btns.count()) + ' / ' + (tts_btns.last.inner_text() if tts_btns.count() else ''))
+        tts_btns.last.click()
+        page.wait_for_timeout(120)
+        tts1 = page.evaluate("() => ({ tts: window.__tts.spoken.slice(), st: window.CS_APP.getState().tts, label: document.querySelectorAll('#messages .msg.assistant [data-action=\"speak-answer\"]')[document.querySelectorAll('#messages .msg.assistant [data-action=\"speak-answer\"]').length - 1].textContent })")
+        sp1 = tts1['tts'][0] if tts1['tts'] else {}
+        check('탭 → speechSynthesis.speak · ko-KR · 버튼 “⏹ 멈춤” · 상태 speaking', len(tts1['tts']) == 1 and sp1.get('lang') == 'ko-KR' and tts1['label'] == '⏹ 멈춤' and tts1['st']['speaking'] is True and tts1['st']['mid'] != '', json.dumps(tts1, ensure_ascii=False)[:260])
+        check('낭독 텍스트: 마크다운/코드블록 간략 정리 (백틱·굵게·코드 제거, “코드 블록 생략”)', '스트리밍 응답이야' in sp1.get('text', '') and '굵게와 code' in sp1.get('text', '') and '**' not in sp1.get('text', '') and '`' not in sp1.get('text', '') and 'console.log' not in sp1.get('text', '') and '코드 블록 생략' in sp1.get('text', ''), sp1.get('text', '')[:200])
+        tts_btns.last.click()
+        page.wait_for_timeout(80)
+        tts2 = page.evaluate("() => ({ cancels: window.__tts.cancels, st: window.CS_APP.getState().tts, label: document.querySelectorAll('#messages .msg.assistant [data-action=\"speak-answer\"]')[document.querySelectorAll('#messages .msg.assistant [data-action=\"speak-answer\"]').length - 1].textContent })")
+        check('⏹ 멈춤 탭 → speechSynthesis.cancel · 버튼 “🔊 듣기” 복귀', tts2['cancels'] >= 1 and tts2['st']['speaking'] is False and tts2['label'] == '🔊 듣기' and '읽어주기를 멈췄어요' in page.inner_text('#toast'), json.dumps(tts2, ensure_ascii=False))
+        tts_btns.last.click()
+        page.wait_for_timeout(80)
+        page.evaluate("() => { window.__tts.last.onend && window.__tts.last.onend(); }")
+        page.wait_for_timeout(60)
+        tts3 = page.evaluate("() => ({ st: window.CS_APP.getState().tts, label: document.querySelectorAll('#messages .msg.assistant [data-action=\"speak-answer\"]')[document.querySelectorAll('#messages .msg.assistant [data-action=\"speak-answer\"]').length - 1].textContent })")
+        check('낭독 끝(onend) → 버튼 “🔊 듣기” 자동 복귀', tts3['st']['speaking'] is False and tts3['label'] == '🔊 듣기', json.dumps(tts3, ensure_ascii=False))
+        # 미지원 환경 → 안내 토스트
+        page.evaluate("() => { try { Object.defineProperty(window, 'speechSynthesis', { configurable: true, writable: true, value: undefined }); } catch (e) { window.speechSynthesis = undefined; } }")
+        tts_btns.last.click()
+        page.wait_for_timeout(80)
+        check('미지원 환경 → “읽어주기를 지원하지 않아요” 안내 토스트 (오류 없음)', '지원하지 않아요' in page.inner_text('#toast'), page.inner_text('#toast'))
+        page.wait_for_timeout(2300)
+
+        # ───────────────── 58. 고급 샘플링 파라미터 ─────────────────
+        print('[58] v1.3.4 고급 샘플링 파라미터 (접힘 details · 입력값만 전송 · 범위 검증 · 백업)')
+        _open_set()
+        page.locator('#advSampling').scroll_into_view_if_needed()
+        check('temperature 아래 <details> 고급 파라미터 (기본 접힘)', page.evaluate("() => document.getElementById('advSampling').open") is False and '고급 파라미터' in page.inner_text('#advSampling summary'))
+        page.click('#advSampling summary')
+        attrs = page.evaluate("""() => { const g = id => { const el = document.getElementById(id); return { min: el.min, max: el.max, step: el.step, val: el.value }; }; return { topP: g('setTopP'), freq: g('setFreqPenalty'), pres: g('setPresPenalty'), seed: g('setSeed') }; }""")
+        check('입력 4종: top_p(0.1~1) · frequency(-2~2) · presence(-2~2) · seed(정수) 모두 빈 칸', attrs['topP']['min'] == '0.1' and attrs['topP']['max'] == '1' and attrs['freq']['min'] == '-2' and attrs['freq']['max'] == '2' and attrs['pres']['min'] == '-2' and attrs['pres']['max'] == '2' and attrs['seed']['step'] == '1' and attrs['topP']['val'] == '' and attrs['freq']['val'] == '' and attrs['pres']['val'] == '' and attrs['seed']['val'] == '', json.dumps(attrs))
+        _close_set()
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log(); send(page, 'hello stream'); wait_text(page, '스트리밍 응답이야', timeout=15000); wait_idle(page)
+        lg_s0 = log()['llm'][-1]
+        check('빈 칸(기본) → top_p·frequency_penalty·presence_penalty·seed 미전송', lg_s0.get('top_p') is None and lg_s0.get('frequency_penalty') is None and lg_s0.get('presence_penalty') is None and lg_s0.get('seed') is None, json.dumps({k: lg_s0.get(k) for k in ('top_p', 'frequency_penalty', 'presence_penalty', 'seed')}))
+        _open_set()
+        page.locator('#advSampling').scroll_into_view_if_needed()
+        if not page.evaluate("() => document.getElementById('advSampling').open"):
+            page.click('#advSampling summary')
+        page.fill('#setTopP', '0.9'); page.fill('#setFreqPenalty', '0.3'); page.fill('#setPresPenalty', '-0.2'); page.fill('#setSeed', '42')
+        check('입력값 저장 sampling = { topP 0.9, frequencyPenalty 0.3, presencePenalty -0.2, seed 42 }', page.evaluate("() => window.CS_APP.getState().sampling") == {'topP': 0.9, 'frequencyPenalty': 0.3, 'presencePenalty': -0.2, 'seed': 42}, json.dumps(page.evaluate("() => window.CS_APP.getState().sampling")))
+        _close_set()
+        reset_log(); send(page, 'hello stream'); wait_text(page, '스트리밍 응답이야', timeout=15000); wait_idle(page)
+        lg_s1 = log()['llm'][-1]
+        check('입력된 값만 body에 포함: top_p 0.9 · frequency_penalty 0.3 · presence_penalty -0.2 · seed 42', lg_s1.get('top_p') == 0.9 and lg_s1.get('frequency_penalty') == 0.3 and lg_s1.get('presence_penalty') == -0.2 and lg_s1.get('seed') == 42, json.dumps({k: lg_s1.get(k) for k in ('top_p', 'frequency_penalty', 'presence_penalty', 'seed')}))
+        _open_set()
+        page.locator('#advSampling').scroll_into_view_if_needed()
+        if not page.evaluate("() => document.getElementById('advSampling').open"):
+            page.click('#advSampling summary')
+        page.fill('#setTopP', '1.5')   # 범위 밖 → 미전송('')
+        page.fill('#setFreqPenalty', '')
+        page.fill('#setPresPenalty', '-0.5')
+        page.fill('#setSeed', '')
+        samp_part = page.evaluate("() => window.CS_APP.getState().sampling")
+        check('범위 밖 top_p 1.5는 무시(미전송) · 빈 칸은 빈 값 유지', samp_part == {'topP': '', 'frequencyPenalty': '', 'presencePenalty': -0.5, 'seed': ''}, json.dumps(samp_part))
+        _close_set()
+        reset_log(); send(page, 'hello stream'); wait_text(page, '스트리밍 응답이야', timeout=15000); wait_idle(page)
+        lg_s2 = log()['llm'][-1]
+        check('부분 입력 → presence_penalty(-0.5)만 전송, 나머지는 미전송', lg_s2.get('presence_penalty') == -0.5 and lg_s2.get('top_p') is None and lg_s2.get('frequency_penalty') is None and lg_s2.get('seed') is None, json.dumps({k: lg_s2.get(k) for k in ('top_p', 'frequency_penalty', 'presence_penalty', 'seed')}))
+        # 백업/복원 포함
+        _open_set()
+        page.locator('#backupSec').scroll_into_view_if_needed()
+        with page.expect_download() as dl_s:
+            page.click('#btnBackupExport')
+        bk_s = os.path.join(ART, 'backup-sampling.json'); dl_s.value.save_as(bk_s)
+        bj_s = json.loads(open(bk_s, encoding='utf-8').read())
+        check('백업 settings.sampling 포함 (presence -0.5 · 나머지 빈 값)', bj_s['settings'].get('sampling') == {'topP': '', 'frequencyPenalty': '', 'presencePenalty': -0.5, 'seed': ''}, json.dumps(bj_s['settings'].get('sampling')))
+        page.locator('#advSampling').scroll_into_view_if_needed()
+        if not page.evaluate("() => document.getElementById('advSampling').open"):
+            page.click('#advSampling summary')
+        page.fill('#setTopP', '0.7')
+        page.locator('#backupSec').scroll_into_view_if_needed()
+        page.set_input_files('#backupInput', bk_s)
+        page.wait_for_function("() => document.querySelector('#backupHint').textContent.includes('백업 복원 완료')", timeout=5000)
+        check('백업 복원 → sampling 되돌아감 (topP 빈 값 · presence -0.5)', page.evaluate("() => window.CS_APP.getState().sampling") == {'topP': '', 'frequencyPenalty': '', 'presencePenalty': -0.5, 'seed': ''} and page.input_value('#setTopP') == '', json.dumps(page.evaluate("() => window.CS_APP.getState().sampling")))
+        # 정리: 샘플링 전부 비움
+        page.locator('#advSampling').scroll_into_view_if_needed()
+        if not page.evaluate("() => document.getElementById('advSampling').open"):
+            page.click('#advSampling summary')
+        page.fill('#setPresPenalty', '')
+        check('정리: 샘플링 전부 빈 값(미전송)', page.evaluate("() => window.CS_APP.getState().sampling") == {'topP': '', 'frequencyPenalty': '', 'presencePenalty': '', 'seed': ''})
+        _close_set()
+
+        # ───────────────── 59. 라이트 / 다크 테마 ─────────────────
+        print('[59] v1.3.4 라이트/다크 테마 (설정 칩 · data-theme · 대비 · 유지)')
+        _open_set()
+        page.locator('#themeSec').scroll_into_view_if_needed()
+        th_chips = page.locator('#themeChips .chip').all_inner_texts()
+        check('설정 › 화면 테마 칩: 다크 (기본) · 라이트 · 기본 다크 선택', th_chips == ['다크 (기본)', '라이트'] and page.locator('#themeChips .chip.on').inner_text() == '다크 (기본)' and page.evaluate("() => document.documentElement.dataset.theme") == 'dark', str(th_chips))
+        dk = page.evaluate("() => ({ bg: getComputedStyle(document.body).backgroundColor, color: getComputedStyle(document.body).color, meta: document.querySelector('meta[name=\"theme-color\"]').content })")
+        check('다크(기본) = 순수 블랙 #000000 배경', dk['bg'] == 'rgb(0, 0, 0)' and dk['meta'] == '#000000', json.dumps(dk))
+        page.click('#themeChips [data-theme="light"]')
+        page.wait_for_timeout(150)
+        lt = page.evaluate("""() => {
+          const cs = el => el ? getComputedStyle(el) : null;
+          function lum(c) { const m = c.match(/[\\d.]+/g).slice(0, 3).map(Number).map(v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }); return 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2]; }
+          function contrast(fg, bg) { const a = lum(fg), b = lum(bg); const hi = Math.max(a, b), lo = Math.min(a, b); return (hi + 0.05) / (lo + 0.05); }
+          const bodyBg = cs(document.body).backgroundColor, bodyInk = cs(document.body).color;
+          const secT = document.querySelector('#settingsOverlay .sec-title');
+          const sheetBg = cs(document.querySelector('#settingsOverlay .sheet')).backgroundColor;
+          const prim = document.querySelector('#settingsOverlay .btn-primary');
+          const field = document.getElementById('setBaseUrl');
+          return { theme: document.documentElement.dataset.theme, bg: bodyBg, ink: bodyInk, meta: document.querySelector('meta[name=\"theme-color\"]').content, scheme: document.querySelector('meta[name=\"color-scheme\"]').content,
+            bodyC: contrast(bodyInk, bodyBg), secC: contrast(cs(secT).color, sheetBg), primC: contrast(cs(prim).color, cs(prim).backgroundColor), fieldBg: cs(field).backgroundColor, fieldInk: cs(field).color,
+            saved: JSON.parse(localStorage.getItem('codeStudio.settings.v1')).theme, state: window.CS_APP.getState().theme };
+        }""")
+        check('라이트 탭 → data-theme=light · 저장 · meta theme-color #ffffff · color-scheme light', lt['theme'] == 'light' and lt['state'] == 'light' and lt['saved'] == 'light' and lt['meta'] == '#ffffff' and lt['scheme'] == 'light', json.dumps(lt, ensure_ascii=False)[:260])
+        check('라이트 배경 #ffffff · 본문·제목·버튼 대비 4.5 이상 (본문 %.1f · 제목 %.1f · 버튼 %.1f)' % (lt['bodyC'], lt['secC'], lt['primC']), lt['bg'] == 'rgb(255, 255, 255)' and lt['bodyC'] >= 4.5 and lt['secC'] >= 4.5 and lt['primC'] >= 4.5 and lt['fieldBg'] == 'rgb(255, 255, 255)', json.dumps(lt, ensure_ascii=False)[:300])
+        page.screenshot(path=os.path.join(ART, 'test-33-light-settings.png'))
+        check_layout(page, '라이트 테마 설정')
+        _close_set()
+        lt_chat = page.evaluate("""() => {
+          const cs = el => el ? getComputedStyle(el) : null;
+          function lum(c) { const m = c.match(/[\\d.]+/g).slice(0, 3).map(Number).map(v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }); return 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2]; }
+          function contrast(fg, bg) { const a = lum(fg), b = lum(bg); const hi = Math.max(a, b), lo = Math.min(a, b); return (hi + 0.05) / (lo + 0.05); }
+          const md = document.querySelector('#messages .msg.assistant .md');
+          const code = document.querySelector('#messages .codeblock code');
+          const cb = document.querySelector('#messages .codeblock');
+          const bubble = document.querySelector('#messages .msg.user .bubble');
+          return { mdC: contrast(cs(md).color, cs(document.body).backgroundColor), codeBg: cs(cb).backgroundColor, codeC: contrast(cs(code).color, cs(cb).backgroundColor), bubbleBg: cs(bubble).backgroundColor, bubbleC: contrast(cs(bubble).color, cs(bubble).backgroundColor), bodyBg: cs(document.body).backgroundColor };
+        }""")
+        check('라이트 채팅: 본문·코드블록 대비 4.5 이상 · 코드 배경 밝음 · 사용자 말풍선 파랑/흰색', lt_chat['mdC'] >= 4.5 and lt_chat['codeC'] >= 4.5 and lt_chat['codeBg'] != 'rgb(23, 23, 23)' and lt_chat['bubbleBg'] == 'rgb(37, 99, 235)' and lt_chat['bubbleC'] >= 4.5, json.dumps(lt_chat)[:260])
+        check_layout(page, '라이트 테마 채팅')
+        page.reload(wait_until='load'); page.wait_for_selector('#composerFoot')
+        check('새로고침 후 라이트 테마 유지', page.evaluate("() => document.documentElement.dataset.theme") == 'light' and page.evaluate("() => getComputedStyle(document.body).backgroundColor") == 'rgb(255, 255, 255)')
+        _open_set(); page.locator('#themeSec').scroll_into_view_if_needed()
+        check('라이트 선택 칩 활성', page.locator('#themeChips .chip.on').inner_text() == '라이트')
+        page.click('#themeChips [data-theme="dark"]')
+        page.wait_for_timeout(120)
+        check('다크 다시 탭 → data-theme=dark · #000000 배경 복귀 · 저장', page.evaluate("() => document.documentElement.dataset.theme") == 'dark' and page.evaluate("() => getComputedStyle(document.body).backgroundColor") == 'rgb(0, 0, 0)' and page.evaluate("() => window.CS_APP.getState().theme") == 'dark')
+        _close_set()
+
+        # ───────────────── 60. 파일 트리 검색 + Actions 원클릭 재실행 ─────────────────
+        print('[60] v1.3.4 GitHub 파일명 실시간 검색 · Actions ↻ 재실행 (POST rerun → 상태 폴링)')
+        page.click('#btnGithub'); page.wait_for_selector('#githubOverlay.open')
+        page.click('#ghTabFiles')
+        page.wait_for_selector('#ghFileList .gh-row', timeout=8000)
+        page.wait_for_timeout(150)
+        total_rows = page.locator('#ghFileList .gh-row').count()
+        check('파일 탐색 시트 상단 파일명 검색 입력창', page.is_visible('#ghFileSearch') and page.get_attribute('#ghFileSearch', 'placeholder') == '파일 이름 검색' and total_rows >= 2, f'{total_rows}')
+        all_entries = page.evaluate("() => Array.from(document.querySelectorAll('#ghFileList .gh-row')).map(r => ({ p: r.getAttribute('data-ghfile'), t: r.getAttribute('data-ghtype') }))")
+        pick_file = ([x['p'] for x in all_entries if x['t'] == 'file'][0].split('/')[-1])
+        term = pick_file.split('.')[0][:5]
+        expect_paths = sorted([x['p'] for x in all_entries if term.lower() in x['p'].lower()])
+        page.fill('#ghFileSearch', term.upper())
+        page.wait_for_function("(term) => { const rs = Array.from(document.querySelectorAll('#ghFileList .gh-row')); return rs.length >= 1 && rs.every(r => (r.getAttribute('data-ghfile') || '').toLowerCase().includes(term)); }", arg=term.lower(), timeout=3000)
+        filt_paths = page.evaluate("() => Array.from(document.querySelectorAll('#ghFileList .gh-row')).map(r => r.getAttribute('data-ghfile'))")
+        check('실시간 필터(대문자 입력 · 대소문자 무시) → 이름에 일치하는 파일만 · 검색 카운트', sorted(filt_paths) == expect_paths and pick_file in filt_paths and page.inner_text('#ghSearchHint') == f'검색 {len(expect_paths)} / {total_rows}개', str(filt_paths) + ' / ' + page.inner_text('#ghSearchHint'))
+        page.fill('#ghFileSearch', 'zzz-no-match')
+        page.wait_for_function("() => document.querySelector('#ghFileList').innerText.includes('일치하는 파일이 없어요')", timeout=3000)
+        check('일치하는 파일 없음 → 빈 결과 안내', page.locator('#ghFileList .gh-row').count() == 0 and 'zzz-no-match' in page.inner_text('#ghFileList'), page.inner_text('#ghFileList')[:120])
+        page.fill('#ghFileSearch', '')
+        page.wait_for_function("() => document.querySelectorAll('#ghFileList .gh-row').length >= 2", timeout=3000)
+        check('검색어 지우면 전체 파일 복귀', page.locator('#ghFileList .gh-row').count() == total_rows and page.inner_text('#ghSearchHint') == '')
+        page.fill('#ghFileSearch', '.')
+        page.wait_for_timeout(120)
+        dot_rows = page.evaluate("() => Array.from(document.querySelectorAll('#ghFileList .gh-row')).map(r => ({ p: r.getAttribute('data-ghfile'), t: r.getAttribute('data-ghtype') }))")
+        check('“.” 검색 → 확장자 없는 일반 폴더(src·multi·pin)는 제외', len(dot_rows) >= 1 and all('.' in x['p'] for x in dot_rows) and not any(x['p'] in ('src', 'multi', 'pin') for x in dot_rows), str(dot_rows)[:200])
+        # 파일 열기 → 모달
+        page.fill('#ghFileSearch', '')
+        page.wait_for_timeout(100)
+        page.locator('#ghFileList .gh-row[data-ghtype="file"]').first.click()
+        page.wait_for_selector('#fileOverlay.open', timeout=8000)
+        page.wait_for_function("() => document.querySelector('#fileView').textContent.length > 0", timeout=8000)
+        page.click('#fileOverlay .sheet-head [data-close="file"]'); page.wait_for_selector('#fileOverlay', state='hidden')
+        # Actions 탭 · 재실행
+        reset_log()
+        M.RERUN.clear()
+        page.click('#ghTabActions')
+        page.wait_for_selector('#ghRunList .gh-row', timeout=8000)
+        page.wait_for_timeout(150)
+        run_rows = page.locator('#ghRunList .gh-row').count()
+        rerun_btns = page.locator('#ghRunList [data-rerun-run]')
+        check('Actions 실행 카드마다 “↻ 재실행” 버튼 (실행 수만큼)', run_rows >= 3 and rerun_btns.count() == run_rows and rerun_btns.first.inner_text() == '↻ 재실행', f'runs={run_rows} btns={rerun_btns.count()}')
+        page.screenshot(path=os.path.join(ART, 'test-34-actions-rerun.png'))
+        reset_log()
+        page.click('#ghRunList [data-rerun-run="9001"]')
+        page.wait_for_function("() => document.getElementById('toast').textContent.includes('재실행 요청')", timeout=4000)
+        toast_rr = page.inner_text('#toast')
+        page.wait_for_function("() => { const s = window.CS_APP.getState().rerunLast; return !!(s && s.pollCount >= 1); }", timeout=6000)
+        gh_rr = log()['gh']
+        posts_rr = [r for r in gh_rr if r['method'] == 'POST' and r['path'].endswith('/actions/runs/9001/rerun')]
+        check('“↻ 재실행” 탭 → POST /repos/{owner}/{repo}/actions/runs/9001/rerun (PAT Bearer) · 토스트', len(posts_rr) == 1 and posts_rr[0]['auth'] == 'Bearer ' + GH_PAT and '재실행 요청' in toast_rr, json.dumps(posts_rr)[:200] + ' / ' + toast_rr)
+        page.wait_for_function("() => { const s = window.CS_APP.getState().rerunLast; return !!(s && s.done === true); }", timeout=15000)
+        rr = page.evaluate("() => window.CS_APP.getState().rerunLast")
+        gh_poll = [r for r in log()['gh'] if r['method'] == 'GET' and r['path'].endswith('/actions/runs')]
+        check('재실행 상태 폴링: listRuns 3회 이상 → 완료 success 수신', rr['conclusion'] == 'success' and rr['status'] == 'completed' and rr['pollCount'] >= 3 and len(gh_poll) >= 3, json.dumps(rr) + f' polls={len(gh_poll)}')
+        check('완료 토스트 “재실행 완료 · 성공” · 목록 카드 성공 표시로 갱신', '재실행 완료' in page.inner_text('#toast') and 'success' in page.inner_text('#ghRunList [data-run-id="9001"]'), page.inner_text('#ghRunList [data-run-id="9001"]')[:120] + ' / ' + page.inner_text('#toast'))
+        M.RERUN.clear()
+        page.click('#ghTabFiles'); page.wait_for_timeout(120)
+        page.click('#githubOverlay .sheet-head [data-close="github"]'); page.wait_for_selector('#githubOverlay', state='hidden')
+
+        # ───────────────── 61. 채팅 코드 블록 즉시 실행 샌드박스 (▶ 실행) ─────────────────
+        print('[61] v1.3.4 코드 블록 ▶ 실행 샌드박스 (sandbox="allow-scripts" srcdoc · 닫기 시 종료)')
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log(); send(page, 'AGENT: run sandbox'); wait_text(page, 'HTML 미리보기 코드야', timeout=15000); wait_idle(page)
+        html_block = page.locator('#messages .codeblock[data-lang="html"]')
+        check('html 코드 블록 헤더: ▶ 실행 버튼 + 복사 버튼 나란히', html_block.count() == 1 and html_block.locator('[data-action="run-code"]').inner_text() == '▶ 실행' and html_block.locator('[data-action="copy-code"]').inner_text() == '복사', str(html_block.count()))
+        lang_run = page.evaluate("""() => { const t = l => { const d = document.createElement('div'); d.innerHTML = window.CS.renderMarkdown('```' + l + '\\nx\\n```'); return !!d.querySelector('[data-action="run-code"]'); }; return { html: t('html'), htm: t('htm'), svg: t('svg'), css: t('css'), js: t('js'), python: t('python'), bash: t('bash') }; }""")
+        check('▶ 실행 버튼: html/htm/svg/css/js 코드 블록에만 표시 (python·bash 없음)', lang_run == {'html': True, 'htm': True, 'svg': True, 'css': True, 'js': True, 'python': False, 'bash': False}, json.dumps(lang_run))
+        html_block.locator('[data-action="run-code"]').click()
+        page.wait_for_selector('#sandboxOverlay.open', timeout=4000)
+        sb = page.evaluate("() => { const f = document.getElementById('sandboxFrame'); return { sandbox: f.getAttribute('sandbox'), srcdoc: f.getAttribute('srcdoc') || '', contentDoc: f.contentDocument ? 'accessible' : null, title: document.getElementById('sandboxTitle').textContent, lang: document.getElementById('sandboxLang').textContent, st: window.CS_APP.getState().lastSandbox }; }")
+        check('▶ 실행 → 인앱 모달 + iframe sandbox="allow-scripts" · srcdoc에 HTML 코드', sb['sandbox'] == 'allow-scripts' and 'Hello Sandbox' in sb['srcdoc'] and 'HTML' in sb['title'] and sb['st']['lang'] == 'html', json.dumps({k: sb[k] for k in ('sandbox', 'title', 'lang', 'st')}, ensure_ascii=False))
+        check('샌드박스 격리: allow-same-origin 없음 → 부모에서 iframe 문서 접근 불가(contentDocument null)', sb['contentDoc'] is None, str(sb['contentDoc']))
+        page.frame_locator('#sandboxFrame').locator('#hi').wait_for(timeout=6000)
+        hi_txt = page.frame_locator('#sandboxFrame').locator('#hi').inner_text()
+        check('샌드박스 iframe 안에서 스크립트 실행 → “Hello Sandbox 42” 렌더', hi_txt == 'Hello Sandbox 42', hi_txt)
+        page.screenshot(path=os.path.join(ART, 'test-35-sandbox.png'))
+        check_layout(page, '코드 실행 샌드박스')
+        page.click('#sandboxOverlay .sheet-head [data-close="sandbox"]')
+        page.wait_for_selector('#sandboxOverlay', state='hidden')
+        sb_closed = page.evaluate("() => { const f = document.getElementById('sandboxFrame'); return { hidden: document.getElementById('sandboxOverlay').hidden, srcdoc: f.getAttribute('srcdoc') }; }")
+        check('닫기 버튼 → 모달 닫힘 + iframe srcdoc 제거 (스크립트 안전 종료)', sb_closed['hidden'] is True and sb_closed['srcdoc'] is None, json.dumps(sb_closed))
+        # js 블록도 실행 가능 (기본 hello stream 응답의 ```js)
+        reset_log(); send(page, 'hello stream'); wait_text(page, '스트리밍 응답이야', timeout=15000); wait_idle(page)
+        js_btn = page.locator('#messages .codeblock[data-lang="js"] [data-action="run-code"]').last
+        js_btn.click()
+        page.wait_for_selector('#sandboxOverlay.open', timeout=4000)
+        page.frame_locator('#sandboxFrame').locator('#__out').wait_for(timeout=6000)
+        page.wait_for_timeout(200)
+        js_out = page.frame_locator('#sandboxFrame').locator('#__out').inner_text()
+        check('js 코드 블록 ▶ 실행 → console.log 출력이 샌드박스에 표시 (“hi”)', 'hi' in js_out, js_out[:80])
+        page.click('#sandboxOverlay .sheet-head [data-close="sandbox"]'); page.wait_for_selector('#sandboxOverlay', state='hidden')
+
+        # ───────────────── 62. 프롬프트 스니펫 + 연속 음성 명령(받아쓰기 후 자동 전송) ─────────────────
+        print('[62] v1.3.4 프롬프트 스니펫 보관함 · 음성 받아쓰기 후 자동 전송')
+        _open_set()
+        page.locator('#snippetSec').scroll_into_view_if_needed()
+        check('설정 › 프롬프트 스니펫 섹션 (0/20 · 이름/내용 입력 · 추가 버튼)', page.is_visible('#btnSnippetAdd') and page.inner_text('#snippetCount') == '0/20' and page.is_visible('#snippetLabel') and page.is_visible('#snippetText') and '프롬프트 스니펫' in page.inner_text('#snippetSec'))
+        snip_text = '최근 커밋을 읽고 버그와 개선점을 한국어로 짧게 리뷰해 주세요.'
+        page.fill('#snippetLabel', '리뷰 요청')
+        page.fill('#snippetText', snip_text)
+        page.click('#btnSnippetAdd')
+        sn1 = page.evaluate("() => window.CS_APP.getState().snippets")
+        check('스니펫 추가 → 저장 · 카운트 1/20 · 목록 1개 · 입력칸 비움 · 토스트', len(sn1) == 1 and sn1[0]['label'] == '리뷰 요청' and sn1[0]['text'] == snip_text and page.inner_text('#snippetCount') == '1/20' and page.locator('#snippetList .snip-item').count() == 1 and page.input_value('#snippetLabel') == '' and page.input_value('#snippetText') == '' and '스니펫을 저장했어요' in page.inner_text('#toast'), json.dumps(sn1, ensure_ascii=False)[:200])
+        page.fill('#snippetText', '커밋 메시지는 한 줄로 짧게 써 줘')
+        page.click('#btnSnippetAdd')
+        sn2 = page.evaluate("() => window.CS_APP.getState().snippets")
+        check('이름 없이 추가 → 내용 앞부분이 이름이 됨 (2개)', len(sn2) == 2 and sn2[1]['label'] == '커밋 메시지는 한 줄로 짧게 써 줘' and page.inner_text('#snippetCount') == '2/20', json.dumps(sn2, ensure_ascii=False)[:200])
+        page.screenshot(path=os.path.join(ART, 'test-36-settings-snippets.png'))
+        check_layout(page, '프롬프트 스니펫 설정')
+        page.locator('#snippetList [data-snippet-del]').last.click()
+        check('스니펫 삭제(✕) → 1개 남음 · 토스트', len(page.evaluate("() => window.CS_APP.getState().snippets")) == 1 and '스니펫을 삭제했어요' in page.inner_text('#toast'))
+        _close_set()
+        page.click('#btnSlash'); page.wait_for_selector('#slashPalette:not([hidden])')
+        check('슬래시 / 팔레트 하단 “내 스니펫”에 저장한 스니펫 표시 (퀵 명령 6개는 그대로)', page.evaluate("() => !document.getElementById('slashSnips').hidden") and page.locator('#slashSnipList .slash-item').count() == 1 and '리뷰 요청' in page.inner_text('#slashSnipList') and page.locator('#slashList .slash-item').count() == 6, page.inner_text('#slashSnips')[:120])
+        page.click('#slashSnipList [data-snippet-insert]')
+        check('스니펫 탭 → 입력창에 지시문 채워짐 · 팔레트 닫힘 · 포커스 · 토스트', page.input_value('#input') == snip_text and page.evaluate("() => document.getElementById('slashPalette').hidden") is True and page.evaluate("() => document.activeElement && document.activeElement.id === 'input'") and '스니펫' in page.inner_text('#toast'), page.input_value('#input')[:80])
+        page.fill('#input', '/리뷰'); page.wait_for_timeout(120)
+        check('“/리뷰” 입력 → 명령은 없지만 라벨이 맞는 스니펫은 표시', page.locator('#slashSnipList .slash-item').count() == 1 and page.evaluate("() => !document.getElementById('slashSnips').hidden"))
+        page.fill('#input', '/fix'); page.wait_for_timeout(120)
+        check('“/fix” 입력 → 스니펫 섹션 숨김 (라벨 불일치)', page.evaluate("() => document.getElementById('slashSnips').hidden") is True and page.locator('#slashList .slash-item').count() == 1)
+        page.fill('#input', ''); page.wait_for_timeout(450)
+        # 음성 받아쓰기 후 자동 전송
+        _open_set()
+        page.locator('#voiceSec').scroll_into_view_if_needed()
+        check('설정 › 음성 받아쓰기 후 자동 전송 토글 (기본 OFF)', page.is_visible('#setVoiceAutoSend') and page.is_checked('#setVoiceAutoSend') is False and page.evaluate("() => window.CS_APP.getState().voiceAutoSend") is False)
+        _close_set()
+        page.evaluate("""() => {
+          window.__srLog = []; window.__lastSR = null;
+          function FakeSR() {
+            var self = this; this.lang = ''; this.interimResults = false; this.continuous = false; this.started = 0; this.stopped = 0;
+            this.start = function () { self.started += 1; window.__srLog.push('start'); window.__lastSR = self; };
+            this.stop = function () { self.stopped += 1; window.__srLog.push('stop'); if (self.onend) self.onend(); };
+          }
+          try { Object.defineProperty(window, 'webkitSpeechRecognition', { value: FakeSR, configurable: true, writable: true }); } catch (e) { window.webkitSpeechRecognition = FakeSR; }
+          try { Object.defineProperty(window, 'SpeechRecognition', { value: undefined, configurable: true, writable: true }); } catch (e) { window.SpeechRecognition = undefined; }
+        }""")
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log()
+        page.click('#btnMic'); page.wait_for_timeout(100)
+        page.evaluate("() => { const r0 = [{ transcript: '자동전송 꺼짐 테스트' }]; r0.isFinal = true; window.__lastSR.onresult({ results: [r0] }); }")
+        page.click('#btnMic'); page.wait_for_timeout(350)
+        check('토글 OFF: 마이크가 끝나도 자동 전송 안 함 (입력창 유지 · LLM 0회)', page.input_value('#input') == '자동전송 꺼짐 테스트' and len(log()['llm']) == 0, page.input_value('#input') + f' llm={len(log()["llm"])}')
+        page.fill('#input', '')
+        _open_set(); page.locator('#voiceSec').scroll_into_view_if_needed(); page.check('#setVoiceAutoSend'); _close_set()
+        check('토글 ON 저장 (voiceAutoSend true)', page.evaluate("() => window.CS_APP.getState().voiceAutoSend") is True and page.evaluate("() => JSON.parse(localStorage.getItem('codeStudio.settings.v1')).voiceAutoSend") is True)
+        reset_log()
+        page.click('#btnMic'); page.wait_for_timeout(100)
+        page.evaluate("() => { const r0 = [{ transcript: '음성 자동 전송 테스트' }]; r0.isFinal = true; window.__lastSR.onresult({ results: [r0] }); }")
+        page.click('#btnMic')
+        toast_as = page.inner_text('#toast')
+        wait_text(page, '스트리밍 응답이야', timeout=15000); wait_idle(page)
+        lg_as = log()['llm']
+        user_as = ''
+        if lg_as:
+            for m in (lg_as[-1].get('messages') or []):
+                if m.get('role') == 'user':
+                    user_as = m.get('content') or ''
+        check('토글 ON: 인식이 끝나자마자 바로 전송 (LLM 1회 · 입력창 비움 · “자동 전송” 토스트)', len(lg_as) == 1 and user_as == '음성 자동 전송 테스트' and page.input_value('#input') == '' and '자동 전송' in toast_as and '음성 자동 전송 테스트' in page.inner_text('#messages'), f'toast={toast_as} / user={user_as}')
+        # 빈 값은 전송하지 않음
+        reset_log()
+        page.click('#btnMic'); page.wait_for_timeout(100)
+        page.click('#btnMic'); page.wait_for_timeout(350)
+        check('빈 값(받아쓴 내용 없음)은 자동 전송하지 않음 (LLM 0회)', len(log()['llm']) == 0 and page.input_value('#input') == '')
+        # 오류로 끝난 경우도 전송하지 않음
+        page.click('#btnMic'); page.wait_for_timeout(100)
+        page.evaluate("() => { const r0 = [{ transcript: '오류 테스트' }]; r0.isFinal = true; window.__lastSR.onresult({ results: [r0] }); window.__lastSR.onerror({ error: 'no-speech' }); window.__lastSR.onend && window.__lastSR.onend(); }")
+        page.wait_for_timeout(300)
+        check('음성 인식 오류로 끝난 경우 자동 전송 안 함 (LLM 0회)', len(log()['llm']) == 0, str(len(log()['llm'])))
+        page.fill('#input', '')
+        _open_set(); page.locator('#voiceSec').scroll_into_view_if_needed(); page.uncheck('#setVoiceAutoSend'); _close_set()
+        check('정리: 자동 전송 토글 다시 OFF', page.evaluate("() => window.CS_APP.getState().voiceAutoSend") is False)
+        page.evaluate("""() => {
+          try { Object.defineProperty(window, 'webkitSpeechRecognition', { value: undefined, configurable: true, writable: true }); } catch (e) { window.webkitSpeechRecognition = undefined; }
+        }""")
+
+        # ───────────────── 63. 1회 마이그레이션 (confirmWrite 기본 OFF · 일일 한도 0.5 → 5.0) ─────────────────
+        print('[63] v1.3.4 localStorage 1회 마이그레이션 (레거시 confirmWrite:true · dailyLimitUsd:0.5 → 자동 전환 · 직접 바꾼 값 유지)')
+        # beforeunload에서 현재 상태를 저장하므로, 레거시 저장본은 새 탭의 add_init_script로 앱 스크립트보다 먼저 심는다
+        saved_ls = json.loads(page.evaluate("() => localStorage.getItem('codeStudio.settings.v1')"))
+        def _mig_load(ls_obj):
+            p2 = ctx.new_page()
+            p2.on('pageerror', lambda e: errors.append('pageerror(mig): ' + str(e)))
+            p2.add_init_script("try { if (window.name !== '__mig_seeded') { window.name = '__mig_seeded'; if (location.protocol.indexOf('http') === 0) localStorage.setItem('codeStudio.settings.v1', %s); } } catch (e) {}" % json.dumps(json.dumps(ls_obj)))
+            p2.goto(PAGE, wait_until='load')
+            p2.wait_for_selector('#composerFoot')
+            p2.wait_for_function("() => window.CS_APP && window.CS_APP.version === '1.3.4'")
+            return p2
+        # (1) 레거시 저장본: confirmWrite true · dailyLimitUsd 0.5 · 마이그레이션 플래그 없음
+        legacy1 = json.loads(json.dumps(saved_ls))
+        legacy1['gh']['confirmWrite'] = True
+        legacy1['dailyLimitUsd'] = 0.5
+        legacy1.pop('confirmWriteAutoOffV134', None)
+        legacy1.pop('dailyLimitRaisedV134', None)
+        p2 = _mig_load(legacy1)
+        st_mg1 = p2.evaluate("() => window.CS_APP.getState()")
+        ls_mg1 = p2.evaluate("() => JSON.parse(localStorage.getItem('codeStudio.settings.v1'))")
+        check('레거시(confirmWrite true · 한도 0.5 · 플래그 없음) → confirmWrite false · dailyLimitUsd 5.0 자동 전환', st_mg1['confirmWrite'] is False and st_mg1['dailyLimitUsd'] == 5 and st_mg1['confirmWriteAutoOffV134'] is True and st_mg1['dailyLimitRaisedV134'] is True, json.dumps({k: st_mg1[k] for k in ('confirmWrite', 'dailyLimitUsd', 'confirmWriteAutoOffV134', 'dailyLimitRaisedV134')}))
+        check('마이그레이션 플래그까지 localStorage에 바로 저장', ls_mg1['gh']['confirmWrite'] is False and ls_mg1['dailyLimitUsd'] == 5 and ls_mg1['confirmWriteAutoOffV134'] is True and ls_mg1['dailyLimitRaisedV134'] is True, json.dumps({'cw': ls_mg1['gh']['confirmWrite'], 'lim': ls_mg1['dailyLimitUsd'], 'f1': ls_mg1['confirmWriteAutoOffV134'], 'f2': ls_mg1['dailyLimitRaisedV134']}))
+        check('마이그레이션 뒤에도 기존 메모리·스니펫·기타 설정 유지', st_mg1['memories'] == [mem2, '답변엔 항상 이모지를 빼줘'] and len(st_mg1['snippets']) == 1 and st_mg1['ghRepo'] == REPO, json.dumps({'mem': st_mg1['memories'], 'snip': len(st_mg1['snippets']), 'repo': st_mg1['ghRepo']}, ensure_ascii=False)[:200])
+        # 사용자가 설정에서 직접 다시 켜고 한도를 바꾸면 그 선택은 유지 (새로고침해도 덮어쓰지 않음)
+        p2.click('#btnSettings'); p2.wait_for_selector('#settingsOverlay.open')
+        p2.check('#setConfirmWrite')
+        p2.fill('#setDailyLimit', '0.7')
+        p2.click('#settingsOverlay .sheet-foot [data-close="settings"]'); p2.wait_for_selector('#settingsOverlay', state='hidden')
+        p2.reload(wait_until='load'); p2.wait_for_selector('#composerFoot'); p2.wait_for_function("() => window.CS_APP && window.CS_APP.version === '1.3.4'")
+        st_mg2 = p2.evaluate("() => window.CS_APP.getState()")
+        check('사용자가 다시 켠 confirmWrite ON · 직접 넣은 한도 0.7 → 새로고침 뒤에도 유지', st_mg2['confirmWrite'] is True and st_mg2['dailyLimitUsd'] == 0.7, json.dumps({k: st_mg2[k] for k in ('confirmWrite', 'dailyLimitUsd')}))
+        p2.close()
+        # (2) 한도는 직접 바꾼 값(0.7)인데 플래그만 없는 레거시 저장본 → 한도는 유지, confirmWrite만 자동 OFF
+        legacy2 = json.loads(json.dumps(saved_ls))
+        legacy2['gh']['confirmWrite'] = True
+        legacy2['dailyLimitUsd'] = 0.7
+        legacy2.pop('confirmWriteAutoOffV134', None)
+        legacy2.pop('dailyLimitRaisedV134', None)
+        p3 = _mig_load(legacy2)
+        st_mg3 = p3.evaluate("() => window.CS_APP.getState()")
+        check('레거시지만 한도를 직접 바꾼 값(0.7)은 유지하고 confirmWrite만 자동 OFF', st_mg3['confirmWrite'] is False and st_mg3['dailyLimitUsd'] == 0.7 and st_mg3['dailyLimitRaisedV134'] is True and st_mg3['confirmWriteAutoOffV134'] is True, json.dumps({k: st_mg3[k] for k in ('confirmWrite', 'dailyLimitUsd')}))
+        p3.close()
+        # 원래 상태로 되돌리기
+        p4 = _mig_load(saved_ls)
+        p4.close()
+        page.wait_for_timeout(150)
+        check('원래 설정 복원 확인 (confirmWrite ON · 한도 0.7 유지 아님 → 저장본 값)', page.evaluate("() => JSON.parse(localStorage.getItem('codeStudio.settings.v1')).gh.confirmWrite") == saved_ls['gh']['confirmWrite'])
+        page.fill('#input', ''); page.wait_for_timeout(400)
+
+        no_secret_leak(page, 'v1.3.4 신규 기능 전부 뒤')
+        check_layout(page, 'v1.3.4 신규 기능 전부 뒤')
 
         no_secret_leak(page, 'v1.3.3 신규 기능 전부 뒤')
         check_layout(page, 'v1.3.3 신규 기능 전부 뒤')

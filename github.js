@@ -89,10 +89,14 @@
     opts = opts || {};
     var c = cfgOf(cfg);
     var res;
+    var extraHeaders = opts.headers;
+    if (opts.body !== undefined) {
+      extraHeaders = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+    }
     try {
       res = await fetch(c.apiBase + path, {
         method: opts.method || 'GET',
-        headers: headersFor(c, opts.headers),
+        headers: headersFor(c, extraHeaders),
         body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
         signal: opts.signal
       });
@@ -513,7 +517,17 @@
     return { ok: true, repo: repo, total: data ? data.total_count : runs.length, runs: runs };
   }
 
-  function cleanLogLines(text) {
+  /* v1.3.4: Actions 실행 재실행 — POST /repos/{owner}/{repo}/actions/runs/{run_id}/rerun (201 Created · 빈 본문 가능) */
+  async function rerunRun(cfg, args) {
+    args = args || {};
+    var repo = repoArg(args.repo, cfg && cfg.repo);
+    var runId = args.run_id;
+    if (runId == null || String(runId).trim() === '') throw new Error('재실행할 실행 ID(run_id)가 없어요.');
+    await api(cfg, '/repos/' + repo + '/actions/runs/' + encodeURIComponent(String(runId).trim()) + '/rerun', { method: 'POST', body: {} });
+    return { ok: true, repo: repo, run_id: runId };
+  }
+
+  function cleanLogLines(text) { 
     return String(text || '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
       .replace(/\r/g, '').split('\n')
       .map(function (l) { return l.replace(/^\d{4}-\d\d-\d\dT[0-9:.]+Z\s*/, '').trimEnd(); });
@@ -899,6 +913,7 @@
     rateLimitKorean: rateLimitKorean,
     listWorkflows: listWorkflows,
     listRuns: listRuns,
+    rerunRun: rerunRun,
     listCommits: listCommits,
     restoreCommit: restoreCommit,
     listArtifacts: listArtifacts,

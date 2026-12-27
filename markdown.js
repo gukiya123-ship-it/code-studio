@@ -130,11 +130,18 @@
     return html;
   }
 
+  /* v1.3.4: html/htm/svg(및 단독 css/js 참고) 코드 블록은 헤더에 ▶ 실행 버튼 — 인앱 샌드박스 iframe 미리보기 */
+  var RUNNABLE_LANGS = ['html', 'htm', 'svg', 'css', 'js'];
   function codeBlock(lang, code) {
     var label = escapeHtml(lang || 'code');
-    return '<div class="codeblock">' +
+    var l = String(lang || '').toLowerCase();
+    var runnable = RUNNABLE_LANGS.indexOf(l) !== -1;
+    return '<div class="codeblock" data-lang="' + label + '">' +
       '<div class="codebar"><span class="codelang">' + label + '</span>' +
-      '<button type="button" class="copybtn" data-action="copy-code">복사</button></div>' +
+      '<span class="codebar-actions">' +
+      (runnable ? '<button type="button" class="runbtn" data-action="run-code">▶ 실행</button>' : '') +
+      '<button type="button" class="copybtn" data-action="copy-code">복사</button>' +
+      '</span></div>' +
       '<pre><code>' + escapeHtml(code.replace(/\n$/, '')) + '</code></pre>' +
       '</div>';
   }

@@ -1,9 +1,9 @@
-/* Code Studio — 프리셋 · 상수 (v1.3.3)
+/* Code Studio — 프리셋 · 상수 (v1.3.4)
  * 모든 API 키·GitHub 토큰은 브라우저 localStorage에만 저장한다. 이 파일에는 어떤 비밀값도 없다. */
 (function (global) {
   'use strict';
 
-  var APP_VERSION = '1.3.3';
+  var APP_VERSION = '1.3.4';
   var APP_NAME = 'Code Studio';
 
   var STORAGE_KEYS = {
@@ -198,6 +198,24 @@
   var PIN_FILE_MAX = 6000;
   var PIN_TOTAL_MAX = 20000;
 
+  /* v1.3.4: 전역 메모리 · 프롬프트 스니펫 · 고급 샘플링 파라미터 · 코드 실행 샌드박스 */
+  var MEMORY_MAX = 50;
+  var MEMORY_ITEM_MAX = 400;
+  var SNIPPETS_MAX = 20;
+  var SNIPPET_TEXT_MAX = 4000;
+  var SAMPLING_RANGES = {
+    top_p: { min: 0.1, max: 1.0, int: false },
+    frequency_penalty: { min: -2.0, max: 2.0, int: false },
+    presence_penalty: { min: -2.0, max: 2.0, int: false },
+    seed: { min: -9007199254740991, max: 9007199254740991, int: true }
+  };
+  var THEME_OPTIONS = [
+    { value: 'dark', label: '다크 (기본)' },
+    { value: 'light', label: '라이트' }
+  ];
+  var RUN_CODE_LANGS = ['html', 'htm', 'svg', 'css', 'js'];
+  var DEFAULT_DAILY_LIMIT_USD = 5.0;
+
   var DEFAULT_SYSTEM_PROMPT = [
     '너는 사용자의 GitHub 저장소를 직접 읽고 고치는 코딩 에이전트야. 한국어로 짧고 분명하게 답해.',
     '',
@@ -253,4 +271,12 @@
   global.CS.MAX_PINS = MAX_PINS;
   global.CS.PIN_FILE_MAX = PIN_FILE_MAX;
   global.CS.PIN_TOTAL_MAX = PIN_TOTAL_MAX;
+  global.CS.MEMORY_MAX = MEMORY_MAX;
+  global.CS.MEMORY_ITEM_MAX = MEMORY_ITEM_MAX;
+  global.CS.SNIPPETS_MAX = SNIPPETS_MAX;
+  global.CS.SNIPPET_TEXT_MAX = SNIPPET_TEXT_MAX;
+  global.CS.SAMPLING_RANGES = SAMPLING_RANGES;
+  global.CS.THEME_OPTIONS = THEME_OPTIONS;
+  global.CS.RUN_CODE_LANGS = RUN_CODE_LANGS;
+  global.CS.DEFAULT_DAILY_LIMIT_USD = DEFAULT_DAILY_LIMIT_USD;
 })(window);
