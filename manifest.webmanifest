@@ -1,0 +1,25 @@
+{
+  "id": "/code-studio/",
+  "name": "Code Studio",
+  "short_name": "Code Studio",
+  "description": "폰에서 GitHub 저장소를 읽고 고치고 커밋·Actions 빌드 로그까지 확인하는 AI 코딩 PWA",
+  "lang": "ko",
+  "dir": "ltr",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "categories": ["developer", "productivity"],
+  "icons": [
+    { "src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "./icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ],
+  "shortcuts": [
+    { "name": "새 대화", "short_name": "새 대화", "url": "./", "icons": [{ "src": "./icon-192.png", "sizes": "192x192" }] }
+  ]
+}

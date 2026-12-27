@@ -1,0 +1,1841 @@
+/* Code Studio v1.0.0 — 폰에서 GitHub 저장소를 읽고 고치고 커밋·Actions 로그까지 보는 AI 코딩 PWA
+ * - API 키·GitHub 토큰은 브라우저 localStorage에만 저장한다 (저장소·DOM·대화 기록에 남기지 않음)
+ * - LLM은 OpenAI 호환 /chat/completions (스트리밍 + tools function calling)
+ * - 도구 호출 결과를 모델에 되돌려 보내는 멀티턴 에이전트 루프 (최대 8라운드, 중간 중단 가능) */
+(function () {
+  'use strict';
+
+  var CS = window.CS;
+  var $ = function (sel, root) { return (root || document).querySelector(sel); };
+  var $$ = function (sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); };
+
+  /* ────────────────────────────── 저장소 ────────────────────────────── */
+  function loadJSON(key, fallback) {
+    try {
+      var raw = localStorage.getItem(key);
+      if (!raw) return fallback;
+      var v = JSON.parse(raw);
+      return v == null ? fallback : v;
+    } catch (e) { return fallback; }
+  }
+  function saveJSON(key, val) {
+    try { localStorage.setItem(key, JSON.stringify(val)); } catch (e) { /* 용량 초과 등 */ }
+  }
+
+  function defaultSettings() {
+    return {
+      preset: 'venice',
+      apiKeys: { venice: '', unorouter: '', apimaster: '', custom: '' },
+      baseUrlOverrides: {},
+      customBaseUrl: '',
+      models: {},
+      veniceNoSystemPrompt: true,
+      veniceMaxTokens: 16384,
+      systemPrompt: CS.DEFAULT_SYSTEM_PROMPT,
+      gh: {
+        pat: '',
+        apiBase: 'https://api.github.com',
+        repo: '',
+        branch: '',
+        confirmWrite: true,
+        repos: []
+      }
+    };
+  }
+
+  function loadSettings() {
+    var d = defaultSettings();
+    var s = loadJSON(CS.STORAGE_KEYS.settings, null);
+    if (!s || typeof s !== 'object') return d;
+    var out = d;
+    if (s.preset && CS.PRESETS[s.preset]) out.preset = s.preset;
+    if (s.apiKeys && typeof s.apiKeys === 'object') {
+      CS.PRESET_ORDER.forEach(function (k) { if (typeof s.apiKeys[k] === 'string') out.apiKeys[k] = s.apiKeys[k]; });
+    }
+    if (typeof s.customBaseUrl === 'string') out.customBaseUrl = s.customBaseUrl;
+    if (s.baseUrlOverrides && typeof s.baseUrlOverrides === 'object') {
+      CS.PRESET_ORDER.forEach(function (k) { if (typeof s.baseUrlOverrides[k] === 'string' && s.baseUrlOverrides[k].trim()) out.baseUrlOverrides[k] = s.baseUrlOverrides[k]; });
+    }
+    if (typeof s.veniceNoSystemPrompt === 'boolean') out.veniceNoSystemPrompt = s.veniceNoSystemPrompt;
+    if (typeof s.veniceMaxTokens === 'number' && isFinite(s.veniceMaxTokens)) out.veniceMaxTokens = s.veniceMaxTokens;
+    if (s.models && typeof s.models === 'object') {
+      CS.PRESET_ORDER.forEach(function (k) { if (typeof s.models[k] === 'string') out.models[k] = s.models[k]; });
+    }
+    if (typeof s.systemPrompt === 'string' && s.systemPrompt.trim()) out.systemPrompt = s.systemPrompt;
+    if (s.gh && typeof s.gh === 'object') {
+      if (typeof s.gh.pat === 'string') out.gh.pat = s.gh.pat;
+      if (typeof s.gh.apiBase === 'string' && s.gh.apiBase.trim()) out.gh.apiBase = s.gh.apiBase;
+      if (typeof s.gh.repo === 'string') out.gh.repo = s.gh.repo;
+      if (typeof s.gh.branch === 'string') out.gh.branch = s.gh.branch;
+      if (typeof s.gh.confirmWrite === 'boolean') out.gh.confirmWrite = s.gh.confirmWrite;
+      if (Array.isArray(s.gh.repos)) out.gh.repos = s.gh.repos.filter(function (r) { return r && r.full_name; });
+    }
+    return out;
+  }
+
+  var state = {
+    settings: loadSettings(),
+    sessions: [],
+    activeId: null,
+    busy: false,
+    abortCtrl: null,
+    statusText: '',
+    turnRound: 0,
+    reg: null,
+    swWaiting: null,
+    gh: { tab: 'files', path: '', files: null, workflows: null, runs: null, loading: false, error: '', currentFile: null, editing: false }
+  };
+
+  function saveSettings() {
+    saveJSON(CS.STORAGE_KEYS.settings, state.settings);
+  }
+
+  function uid() {
+    return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  }
+
+  function findSession(id) {
+    for (var i = 0; i < state.sessions.length; i++) if (state.sessions[i].id === id) return state.sessions[i];
+    return null;
+  }
+  function currentSession() { return findSession(state.activeId); }
+
+  function newSession(persist) {
+    var s = { id: uid(), title: '새 대화', createdAt: Date.now(), updatedAt: Date.now(), messages: [], pending: null };
+    state.sessions.unshift(s);
+    state.activeId = s.id;
+    state.turnRound = 0;
+    if (state.sessions.length > 30) state.sessions.length = 30;
+    if (persist !== false) saveSessions();
+    return s;
+  }
+
+  function pruneSessions() {
+    // 도구 결과 본문이 아주 큰 경우 저장 전에 잘라 localStorage 용량을 지킨다
+    state.sessions.forEach(function (s) {
+      (s.messages || []).forEach(function (m) {
+        if (m.role === 'tool' && typeof m.content === 'string' && m.content.length > 80000) {
+          m.content = m.content.slice(0, 80000);
+        }
+      });
+    });
+  }
+
+  function saveSessions() {
+    pruneSessions();
+    saveJSON(CS.STORAGE_KEYS.sessions, { activeId: state.activeId, sessions: state.sessions });
+  }
+
+  function loadSessions() {
+    var data = loadJSON(CS.STORAGE_KEYS.sessions, null);
+    if (data && Array.isArray(data.sessions) && data.sessions.length) {
+      state.sessions = data.sessions.filter(function (s) { return s && s.id && Array.isArray(s.messages); });
+      state.activeId = data.activeId;
+      if (!findSession(state.activeId)) state.activeId = state.sessions[0].id;
+    }
+    if (!state.sessions.length) newSession(false);
+  }
+
+  /* ────────────────────────────── 현재 API 설정 ────────────────────────────── */
+  function presetNow() { return CS.PRESETS[state.settings.preset] || CS.PRESETS.venice; }
+  function stripSlash(u) { return String(u || '').trim().replace(/\/+$/, ''); }
+  function baseUrlNow() {
+    if (state.settings.preset === 'custom') return stripSlash(state.settings.customBaseUrl);
+    var p = state.settings.preset;
+    return stripSlash(state.settings.baseUrlOverrides[p] || presetNow().baseUrl);
+  }
+  function apiKeyNow() {
+    return String(state.settings.apiKeys[state.settings.preset] || '').trim();
+  }
+  function modelNow() {
+    var p = state.settings.preset;
+    var stored = String(state.settings.models[p] || '').trim();
+    if (stored) return stored;
+    return (CS.PRESETS[p].models[0] || '');
+  }
+  function ghCfg() {
+    return { pat: state.settings.gh.pat, apiBase: state.settings.gh.apiBase, repo: state.settings.gh.repo };
+  }
+
+  /* ────────────────────────────── DOM 참조 ────────────────────────────── */
+  var el = {};
+  function cacheEls() {
+    ['chatScroll', 'welcome', 'messages', 'statusLine', 'input', 'btnSend', 'btnHistory', 'btnModel', 'btnGithub', 'btnNew', 'btnSettings',
+      'presetLabel', 'modelLabel', 'composerFoot', 'toast',
+      'settingsOverlay', 'presetChips', 'presetDesc', 'setBaseUrl', 'btnResetBaseUrl', 'setApiKey', 'modelChips', 'setModel',
+      'veniceOpts', 'setVeniceNoSys', 'setVeniceMaxTokens',
+      'setGhPat', 'setGhRepo', 'btnLoadRepos', 'repoLoadHint', 'setGhBranch', 'setConfirmWrite', 'setGhApiBase',
+      'setSystemPrompt', 'btnResetPrompt', 'btnClearAll', 'clearHint', 'aboutVersion', 'btnCheckUpdate', 'updateStatus', 'saveHint',
+      'githubOverlay', 'ghRepoSelect', 'ghRefreshRepos', 'ghSheetStatus', 'ghTabFiles', 'ghTabActions', 'ghFilesPanel', 'ghActionsPanel',
+      'ghCrumb', 'ghFilesRefresh', 'ghFileList', 'ghActionsRefresh', 'ghWorkflowList', 'ghRunList',
+      'historyOverlay', 'btnDrawerNew', 'historyList',
+      'fileOverlay', 'fileTitle', 'fileMeta', 'fileView', 'fileEdit', 'btnFileEdit', 'fileMsg', 'btnFileCommit', 'fileStatus',
+      'logOverlay', 'logTitle', 'logSummary', 'logView', 'logArtifacts', 'ghReleasesLink',
+      'updateOverlay', 'updateTitle', 'updateText', 'btnUpdateNow', 'btnUpdateLater'
+    ].forEach(function (id) { el[id] = document.getElementById(id); });
+  }
+
+  /* ────────────────────────────── 작은 유틸 ────────────────────────────── */
+  var toastTimer = 0;
+  function toast(text) {
+    if (!el.toast) return;
+    el.toast.textContent = text;
+    el.toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.toast.hidden = true; }, 2200);
+  }
+
+  function safeParse(s) {
+    if (s && typeof s === 'object') return s;
+    try { return JSON.parse(s); } catch (e) { return null; }
+  }
+
+  function esc(s) { return CS.escapeHtml(s); }
+
+  function fmtSize(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + 'B';
+    if (n < 1048576) return (n / 1024).toFixed(1) + 'KB';
+    return (n / 1048576).toFixed(1) + 'MB';
+  }
+
+  function fmtTime(ts) {
+    try {
+      var d = new Date(ts);
+      var now = new Date();
+      var same = d.toDateString() === now.toDateString();
+      var hh = String(d.getHours()).padStart(2, '0');
+      var mm = String(d.getMinutes()).padStart(2, '0');
+      if (same) return hh + ':' + mm;
+      return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + hh + ':' + mm;
+    } catch (e) { return ''; }
+  }
+
+  /* ────────────────────────────── 도구 정의 ────────────────────────────── */
+  var TOOL_DEFS = [
+    {
+      type: 'function',
+      function: {
+        name: 'gh_list_repos',
+        description: 'GitHub 계정의 저장소 목록을 최신순으로 가져온다. 저장소 이름(owner/name)을 모를 때 먼저 쓴다.',
+        parameters: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', description: '저장소 이름·설명에 포함될 검색어 (선택)' },
+            per_page: { type: 'integer', description: '최대 개수 (기본 100)' }
+          }
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'gh_list_files',
+        description: '저장소의 한 폴더에 있는 파일·폴더 목록을 가져온다. path를 비우면 루트다.',
+        parameters: {
+          type: 'object',
+          properties: {
+            repo: { type: 'string', description: 'owner/name. 생략하면 앱에서 선택한 저장소' },
+            path: { type: 'string', description: '폴더 경로 (예: app/src). 비우면 루트' },
+            ref: { type: 'string', description: '브랜치·태그·커밋 SHA (선택)' }
+          }
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'gh_read_file',
+        description: '저장소의 파일 하나를 읽어 전체 내용과 SHA를 돌려준다. 파일을 고치기 전에 반드시 먼저 읽는다.',
+        parameters: {
+          type: 'object',
+          properties: {
+            repo: { type: 'string', description: 'owner/name. 생략하면 선택한 저장소' },
+            path: { type: 'string', description: '파일 경로 (예: README.md)' },
+            ref: { type: 'string', description: '브랜치·태그·커밋 SHA (선택)' }
+          },
+          required: ['path']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'gh_write_file',
+        description: '파일 전체 내용(content)을 GitHub에 커밋한다. 새 파일이면 만들고, 있으면 SHA를 붙여 수정한다. 비밀값(API 키·토큰)은 절대 넣지 않는다.',
+        parameters: {
+          type: 'object',
+          properties: {
+            repo: { type: 'string', description: 'owner/name. 생략하면 선택한 저장소' },
+            path: { type: 'string', description: '파일 경로' },
+            content: { type: 'string', description: '커밋할 파일 전체 내용(UTF-8)' },
+            message: { type: 'string', description: '커밋 메시지 한 줄' },
+            branch: { type: 'string', description: '커밋할 브랜치 (생략하면 저장소 기본 브랜치)' },
+            sha: { type: 'string', description: '기존 파일의 blob SHA (생략하면 앱이 자동으로 조회)' }
+          },
+          required: ['path', 'content', 'message']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'gh_list_workflows',
+        description: '저장소의 GitHub Actions 워크플로 목록(name, path, state)을 가져온다.',
+        parameters: {
+          type: 'object',
+          properties: {
+            repo: { type: 'string', description: 'owner/name. 생략하면 선택한 저장소' }
+          }
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'gh_get_run_logs',
+        description: 'GitHub Actions 실행 하나의 성공/실패와 실패 작업의 에러 로그 줄을 요약한다. run_id를 생략하면 가장 최근 실행을 본다.',
+        parameters: {
+          type: 'object',
+          properties: {
+            repo: { type: 'string', description: 'owner/name. 생략하면 선택한 저장소' },
+            run_id: { type: 'integer', description: 'Actions 실행 ID (선택, 생략하면 최신 실행)' }
+          }
+        }
+      }
+    }
+  ];
+
+  function toolLabel(name) {
+    switch (name) {
+      case 'gh_list_repos': return '저장소 목록';
+      case 'gh_list_files': return '폴더 목록';
+      case 'gh_read_file': return '파일 읽기';
+      case 'gh_write_file': return '파일 커밋';
+      case 'gh_list_workflows': return '워크플로 목록';
+      case 'gh_get_run_logs': return 'Actions 빌드 로그';
+      default: return name || '도구';
+    }
+  }
+
+  function targetFromArgs(name, args) {
+    args = args || {};
+    if (name === 'gh_list_files' || name === 'gh_read_file' || name === 'gh_write_file') {
+      return (args.repo ? String(args.repo).split('/').pop() + '/' : '') + (args.path || '/');
+    }
+    if (name === 'gh_get_run_logs') return args.run_id ? '#' + args.run_id : '최신 실행';
+    if (name === 'gh_list_repos') return args.query ? '“' + args.query + '”' : '';
+    return args.repo || '';
+  }
+
+  function truncate(s, n) {
+    s = String(s == null ? '' : s);
+    return s.length > n ? s.slice(0, n) + '\n… (이하 ' + (s.length - n) + '자 생략)' : s;
+  }
+
+  function toToolContent(name, result) {
+    var copy = result;
+    var text;
+    try { text = JSON.stringify(copy); } catch (e) { text = String(copy); }
+    if (text.length > 60000) {
+      if (name === 'gh_read_file' && typeof result.content === 'string') {
+        copy = {};
+        for (var k in result) copy[k] = result[k];
+        copy.content = truncate(result.content, 36000);
+        copy.truncated = true;
+        text = JSON.stringify(copy);
+      } else if (name === 'gh_get_run_logs') {
+        copy = JSON.parse(JSON.stringify(result));
+        (copy.jobs || []).forEach(function (j) { if (Array.isArray(j.tail)) j.tail = j.tail.slice(-6); });
+        text = JSON.stringify(copy);
+        if (text.length > 60000) text = text.slice(0, 60000) + '…';
+      } else if (text.length > 60000) {
+        text = text.slice(0, 60000) + '…';
+      }
+    }
+    return text;
+  }
+
+  function buildMeta(name, args, result) {
+    var target = targetFromArgs(name, args);
+    var detailsText = '';
+    var summary = '';
+    if (name === 'gh_list_repos') {
+      summary = result.repos.length + '개 저장소';
+      detailsText = result.repos.map(function (r) {
+        return (r.private ? '🔒 ' : '📁 ') + r.full_name + ' · ' + r.default_branch + (r.description ? ' · ' + r.description : '');
+      }).join('\n') || '저장소가 없어요';
+    } else if (name === 'gh_list_files') {
+      target = (result.repo || args.repo || '') + '/' + (result.path || '');
+      summary = result.entries.length + '개 항목';
+      detailsText = result.entries.map(function (e) {
+        return (e.type === 'dir' ? '📁 ' : '📄 ') + e.name + (e.type === 'file' && e.size != null ? ' · ' + fmtSize(e.size) : '');
+      }).join('\n') || '빈 폴더예요';
+    } else if (name === 'gh_read_file') {
+      target = result.path;
+      summary = fmtSize(result.size != null ? result.size : result.content.length) + (result.truncated ? ' · 앞부분만' : '');
+      detailsText = result.content;
+    } else if (name === 'gh_write_file') {
+      target = result.path;
+      summary = (result.created ? '새 파일 커밋 ' : '수정 커밋 ') + (result.commit || '').slice(0, 7) + ' · ' + result.branch;
+      detailsText = 'repo: ' + result.repo + '\npath: ' + result.path + '\nbranch: ' + result.branch + '\ncommit: ' + result.commit +
+        (result.html_url ? '\n' + result.html_url : '') + '\nmessage: ' + (args.message || '');
+    } else if (name === 'gh_list_workflows') {
+      target = result.repo;
+      summary = result.workflows.length + '개 워크플로';
+      detailsText = result.workflows.map(function (w) { return '⚙ ' + w.name + ' · ' + w.state + ' · ' + w.path; }).join('\n') || '워크플로가 없어요';
+    } else if (name === 'gh_get_run_logs') {
+      if (result.found === false) {
+        target = '';
+        summary = result.message;
+        detailsText = result.message;
+      } else {
+        target = '#' + (result.run.run_number || result.run.id);
+        summary = result.summary;
+        var lines = [];
+        lines.push('결론: ' + result.conclusion + (result.run.head_branch ? ' · 브랜치 ' + result.run.head_branch : '') + (result.run.head_sha ? ' · ' + result.run.head_sha : ''));
+        if (result.run.html_url) lines.push(result.run.html_url);
+        if (result.artifacts && result.artifacts.length) {
+          lines.push('');
+          lines.push('📦 아티팩트 (' + result.artifacts.length + '개 · 앱의 GitHub › Actions 탭에서 내려받기 가능):');
+          result.artifacts.forEach(function (a) {
+            lines.push('  · ' + a.name + ' · ' + fmtSize(a.size_in_bytes) + (a.expired ? ' · 만료됨' : '') + ' (id ' + a.id + ')');
+          });
+        }
+        (result.jobs || []).forEach(function (j) {
+          lines.push('');
+          lines.push('■ ' + j.name + ' — ' + (j.conclusion || j.status));
+          (j.steps || []).forEach(function (s) {
+            var mark = s.conclusion === 'success' ? '✓' : s.conclusion === 'failure' ? '✗' : s.conclusion === 'skipped' ? '–' : '·';
+            lines.push('  ' + mark + ' ' + s.name + (s.conclusion ? ' (' + s.conclusion + ')' : ''));
+          });
+          if (j.errors && j.errors.length) {
+            lines.push('  에러 로그:');
+            j.errors.forEach(function (e) { lines.push('  ' + e); });
+          } else if (j.logNote) {
+            lines.push('  ' + j.logNote);
+          }
+          if (j.errors && j.errors.length && j.tail && j.tail.length) {
+            lines.push('  마지막 줄:');
+            j.tail.slice(-6).forEach(function (t) { lines.push('  ' + t); });
+          }
+        });
+        detailsText = lines.join('\n');
+      }
+    }
+    var metaOut = { ok: true, blocked: false, label: toolLabel(name), target: target, summary: summary, detailsText: detailsText, diff: null };
+    if (name === 'gh_get_run_logs' && result.found !== false && result.artifacts && result.artifacts.length) {
+      metaOut.artifacts = result.artifacts;
+    }
+    return metaOut;
+  }
+
+  /* 비밀값 가드: 저장된 API 키·PAT·흔한 토큰 형태가 커밋 내용에 있으면 막는다 */
+  function scanSecret(content) {
+    var text = String(content == null ? '' : content);
+    var secrets = [];
+    CS.PRESET_ORDER.forEach(function (k) { if (state.settings.apiKeys[k]) secrets.push(state.settings.apiKeys[k]); });
+    if (state.settings.gh.pat) secrets.push(state.settings.gh.pat);
+    for (var i = 0; i < secrets.length; i++) {
+      var s = String(secrets[i]).trim();
+      if (s && s.length >= 8 && text.indexOf(s) !== -1) return '설정에 저장된 API 키/PAT';
+    }
+    if (/gh[pousr]_[A-Za-z0-9]{20,}/.test(text)) return 'GitHub 토큰(ghp_…)';
+    if (/github_pat_[A-Za-z0-9_]{20,}/.test(text)) return 'GitHub 토큰(github_pat_…)';
+    if (/sk-[A-Za-z0-9_-]{24,}/.test(text)) return 'API 키(sk-…)';
+    if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(text)) return '개인키 블록';
+    return null;
+  }
+
+  async function callTool(name, args) {
+    var cfg = ghCfg();
+    if (!cfg.pat) throw new Error('GitHub Personal Access Token이 없어요. 설정에서 먼저 넣어 주세요.');
+    args = args || {};
+    if (name === 'gh_list_repos') return CS.github.listRepos(cfg, args);
+    if (name === 'gh_list_files') return CS.github.listFiles(cfg, args);
+    if (name === 'gh_read_file') return CS.github.readFile(cfg, args);
+    if (name === 'gh_write_file') return CS.github.writeFile(cfg, args);
+    if (name === 'gh_list_workflows') return CS.github.listWorkflows(cfg, args);
+    if (name === 'gh_get_run_logs') return CS.github.getRunLogs(cfg, args);
+    throw new Error('알 수 없는 도구예요: ' + name);
+  }
+
+  function pushToolMessage(session, call, name, content, meta) {
+    var msg = { role: 'tool', tool_call_id: call.id, name: name, content: content, meta: meta, mid: uid(), ts: Date.now() };
+    session.messages.push(msg);
+    session.updatedAt = Date.now();
+    return msg;
+  }
+
+  async function executeToolCall(session, call) {
+    var name = call.function && call.function.name;
+    var args = safeParse(call.function && call.function.arguments) || {};
+    if (typeof args !== 'object' || Array.isArray(args)) args = {};
+    el.statusLine.textContent = '도구 실행 중 · ' + toolLabel(name) + '…';
+    el.statusLine.hidden = false;
+    var content = '', meta = null;
+    try {
+      if (name === 'gh_write_file') {
+        var guard = scanSecret(args.content);
+        if (guard) {
+          content = JSON.stringify({ ok: false, blocked: true, error: guard + ' 형태의 비밀값이 내용에 들어 있어 커밋을 막았어요. 비밀값은 파일에 쓰지 마세요.' });
+          meta = { ok: false, blocked: true, label: toolLabel(name), target: args.path || '', summary: '커밋 차단됨 · 비밀값 포함', detailsText: '내용에 ' + guard + '이(가) 들어 있어 커밋을 막았어요.', diff: null };
+        } else {
+          if (!state.settings.gh.pat) throw new Error('GitHub Personal Access Token이 없어요. 설정에서 먼저 넣어 주세요.');
+          var oldContent = null;
+          if (args.path) {
+            try {
+              var cur = await CS.github.readFile(ghCfg(), { repo: args.repo, path: args.path, ref: args.branch });
+              oldContent = cur.content;
+            } catch (e) { oldContent = null; }
+          }
+          var res = await CS.github.writeFile(ghCfg(), args);
+          content = toToolContent(name, res);
+          meta = buildMeta(name, args, res);
+          var st = CS.diffStats(oldContent, String(args.content));
+          meta.diff = { old: oldContent, new: String(args.content), added: st.added, removed: st.removed };
+          meta.summary += ' (+' + st.added + ' −' + st.removed + ')';
+        }
+      } else {
+        var result = await callTool(name, args);
+        content = toToolContent(name, result);
+        meta = buildMeta(name, args, result);
+      }
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      var emsg = (e && e.message) ? e.message : String(e);
+      content = JSON.stringify({ ok: false, error: emsg });
+      meta = { ok: false, blocked: false, label: toolLabel(name), target: targetFromArgs(name, args), summary: emsg, detailsText: emsg, diff: null };
+    }
+    el.statusLine.hidden = true;
+    return pushToolMessage(session, call, name, content, meta);
+  }
+
+  /* 쓰기 전 확인: pending 카드를 띄우고 루프를 잠시 멈춘다 */
+  async function preparePending(session, call) {
+    var args = safeParse(call.function && call.function.arguments);
+    if (!args || typeof args !== 'object' || typeof args.path !== 'string' || !args.path.trim() || typeof args.content !== 'string') return false;
+    if (!state.settings.gh.pat) return false;
+    // 비밀값이 들어 있으면 승인 카드도 띄우지 않고 바로 차단 경로로 보낸다
+    if (scanSecret(args.content)) return false;
+    el.statusLine.textContent = '변경 내용을 준비하는 중…';
+    el.statusLine.hidden = false;
+    var oldContent = null, exists = false;
+    try {
+      var cur = await CS.github.readFile(ghCfg(), { repo: args.repo, path: args.path, ref: args.branch });
+      oldContent = cur.content; exists = true;
+    } catch (e) { oldContent = null; }
+    el.statusLine.hidden = true;
+    session.pending = { id: uid(), tool_call_id: call.id, call: call, args: args, oldContent: oldContent, exists: exists, createdAt: Date.now() };
+    session.updatedAt = Date.now();
+    return true;
+  }
+
+  /* ────────────────────────────── LLM 스트리밍 ────────────────────────────── */
+  function apiMessages(session) {
+    var out = [];
+    var sys = String(state.settings.systemPrompt || '').trim() || CS.DEFAULT_SYSTEM_PROMPT;
+    out.push({ role: 'system', content: sys });
+    session.messages.forEach(function (m) {
+      if (m.streaming) return;
+      if (m.role === 'user') out.push({ role: 'user', content: m.content });
+      else if (m.role === 'assistant') {
+        var o = { role: 'assistant', content: m.content || '' };
+        if (m.tool_calls && m.tool_calls.length) o.tool_calls = m.tool_calls.map(function (c) {
+          return { id: c.id, type: 'function', function: { name: c.function.name, arguments: c.function.arguments || '{}' } };
+        });
+        out.push(o);
+      } else if (m.role === 'tool') {
+        out.push({ role: 'tool', tool_call_id: m.tool_call_id, name: m.name, content: m.content });
+      }
+    });
+    return out;
+  }
+
+  var streamRaf = 0;
+  var streamingMsg = null;
+  function scheduleStreamRender(msg) {
+    streamingMsg = msg;
+    if (streamRaf) return;
+    streamRaf = requestAnimationFrame(function () {
+      streamRaf = 0;
+      paintStreaming(streamingMsg);
+    });
+  }
+  function paintStreaming(msg) {
+    if (!msg || !msg.mid) return;
+    var node = el.messages.querySelector('.msg[data-mid="' + msg.mid + '"] .md');
+    if (!node) { renderMessages(); return; }
+    node.innerHTML = CS.renderMarkdown(msg.content) + '<span class="cursor"></span>';
+    scrollToBottomIfNeeded();
+  }
+
+  async function streamCompletion(session, msg) {
+    var base = baseUrlNow();
+    var model = modelNow();
+    if (!base) throw new Error('API Base URL이 비어 있어요. 설정에서 Custom 프리셋의 Base URL을 입력해 주세요.');
+    if (!model) throw new Error('모델 ID가 비어 있어요. 설정에서 모델을 고르거나 입력해 주세요.');
+    var key = apiKeyNow();
+    var headers = { 'Content-Type': 'application/json' };
+    if (key) headers['Authorization'] = 'Bearer ' + key;
+    var body = {
+      model: model,
+      messages: apiMessages(session),
+      stream: true,
+      tools: TOOL_DEFS,
+      tool_choice: 'auto'
+    };
+    // Venice: 기본으로 붙는 약 1,500토큰 시스템 프롬프트를 끄고(기본값), 추론 토큰까지 감안해 max_tokens를 넉넉히 잡는다
+    if (state.settings.preset === 'venice') {
+      if (state.settings.veniceNoSystemPrompt !== false) {
+        body.venice_parameters = { include_venice_system_prompt: false };
+      }
+      var mt = parseInt(state.settings.veniceMaxTokens, 10);
+      if (mt > 0) body.max_tokens = mt;
+    }
+    var signal = state.abortCtrl ? state.abortCtrl.signal : undefined;
+    var res;
+    try {
+      res = await fetch(base + '/chat/completions', { method: 'POST', headers: headers, body: JSON.stringify(body), signal: signal });
+    } catch (e) {
+      if (e && (e.name === 'AbortError' || (signal && signal.aborted))) return { aborted: true };
+      throw new Error('API 서버에 연결하지 못했어요: ' + base);
+    }
+    if (!res.ok) {
+      var raw = '';
+      try { raw = await res.text(); } catch (e) {}
+      var m = '';
+      try { var j = JSON.parse(raw); m = (j && j.error && (j.error.message || j.error)) || (j && j.message) || ''; } catch (e) {}
+      if (!m) m = raw.slice(0, 300) || res.statusText;
+      if (typeof m !== 'string') m = JSON.stringify(m);
+      var hint = res.status === 401 ? ' (API 키를 확인해 주세요)' : (res.status === 404 ? ' (Base URL과 모델 ID를 확인해 주세요)' : '');
+      throw new Error('HTTP ' + res.status + ': ' + m + hint);
+    }
+
+    var callsByIndex = {};
+    var sawAny = false;
+    function handleLine(line) {
+      line = line.trim();
+      if (!line || line.charAt(0) === ':') return;
+      if (line.indexOf('data:') !== 0) return;
+      var payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') return;
+      var json;
+      try { json = JSON.parse(payload); } catch (e) { return; }
+      var choice = json.choices && json.choices[0];
+      if (!choice) return;
+      sawAny = true;
+      var delta = choice.delta || choice.message || {};
+      if (typeof delta.content === 'string' && delta.content) {
+        msg.content += delta.content;
+        scheduleStreamRender(msg);
+      }
+      if (Array.isArray(delta.tool_calls)) {
+        delta.tool_calls.forEach(function (tc, pos) {
+          var idx = (tc.index != null) ? tc.index : pos;
+          var entry = callsByIndex[idx];
+          if (!entry) entry = callsByIndex[idx] = { id: '', type: 'function', function: { name: '', arguments: '' } };
+          if (tc.id) entry.id = tc.id;
+          if (tc.function) {
+            if (tc.function.name) entry.function.name += tc.function.name;
+            if (tc.function.arguments) entry.function.arguments += tc.function.arguments;
+          }
+        });
+      }
+    }
+
+    var ct = (res.headers.get('content-type') || '').toLowerCase();
+    try {
+      if (ct.indexOf('text/event-stream') !== -1 || ct.indexOf('stream') !== -1 || !res.body) {
+        if (!res.body) throw new Error('응답 본문이 비어 있어요');
+        var reader = res.body.getReader();
+        var dec = new TextDecoder();
+        var buf = '';
+        while (true) {
+          if (signal && signal.aborted) { try { reader.cancel(); } catch (e) {} return { aborted: true }; }
+          var chunk = await reader.read();
+          if (chunk.done) break;
+          buf += dec.decode(chunk.value, { stream: true });
+          var lines = buf.split(/\r?\n/);
+          buf = lines.pop();
+          for (var i = 0; i < lines.length; i++) handleLine(lines[i]);
+        }
+        if (buf) handleLine(buf);
+        if (!sawAny) {
+          // 일부 서버는 content-type을 stream으로 주고도 JSON 한 덩어리를 보낸다
+          try {
+            var j2 = JSON.parse(buf || '');
+            if (j2 && j2.choices) applyNonStream(j2);
+          } catch (e) {}
+        }
+      } else {
+        var text = await res.text();
+        var j = JSON.parse(text);
+        applyNonStream(j);
+      }
+    } catch (e) {
+      if (e && (e.name === 'AbortError' || (signal && signal.aborted))) return { aborted: true };
+      throw e;
+    }
+
+    function applyNonStream(j) {
+      var choice = j && j.choices && j.choices[0];
+      if (!choice) return;
+      var m0 = choice.message || {};
+      if (typeof m0.content === 'string') { msg.content += m0.content; scheduleStreamRender(msg); }
+      if (Array.isArray(m0.tool_calls)) {
+        m0.tool_calls.forEach(function (tc, idx) {
+          callsByIndex[idx] = {
+            id: tc.id || '', type: 'function',
+            function: { name: (tc.function && tc.function.name) || '', arguments: (tc.function && tc.function.arguments) || '{}' }
+          };
+        });
+      }
+    }
+
+    var calls = Object.keys(callsByIndex).map(function (k) { return callsByIndex[k]; })
+      .filter(function (c) { return c.function && c.function.name; })
+      .map(function (c, i) {
+        if (!c.id) c.id = 'call_' + i + '_' + Date.now().toString(36);
+        if (!c.function.arguments) c.function.arguments = '{}';
+        return c;
+      });
+    return { aborted: false, tool_calls: calls };
+  }
+
+  /* ────────────────────────────── 에이전트 루프 ────────────────────────────── */
+  function startBusy() {
+    state.busy = true;
+    state.abortCtrl = new AbortController();
+    renderComposer();
+  }
+  function endBusy() {
+    state.busy = false;
+    state.abortCtrl = null;
+    state.statusText = '';
+    el.statusLine.hidden = true;
+    saveSessions();
+    renderComposer();
+    renderMessages();
+    scrollToBottomIfNeeded();
+  }
+  function stopGeneration() {
+    if (!state.busy) return;
+    if (state.abortCtrl) state.abortCtrl.abort();
+  }
+
+  function handleRunError(session, e) {
+    if (e && (e.name === 'AbortError')) return;
+    var text = '오류: ' + ((e && e.message) ? e.message : String(e));
+    session.messages.push({ role: 'note', error: true, content: text, mid: uid(), ts: Date.now() });
+    session.updatedAt = Date.now();
+  }
+
+  async function driveAgent(session) {
+    while (state.turnRound < CS.MAX_ROUNDS) {
+      state.turnRound++;
+      var msg = { role: 'assistant', content: '', streaming: true, mid: uid(), ts: Date.now() };
+      session.messages.push(msg);
+      session.updatedAt = Date.now();
+      renderMessages();
+      scrollToBottomIfNeeded(true);
+      var res;
+      try {
+        res = await streamCompletion(session, msg);
+      } catch (e) {
+        msg.streaming = false;
+        if (!msg.content && !(msg.tool_calls && msg.tool_calls.length)) {
+          var idx = session.messages.indexOf(msg);
+          if (idx !== -1) session.messages.splice(idx, 1);
+          session.updatedAt = Date.now();
+          saveSessions();
+          throw e;
+        }
+        msg.error = (e && e.message) ? e.message : String(e);
+        session.updatedAt = Date.now();
+        saveSessions();
+        renderMessages();
+        return;
+      }
+      msg.streaming = false;
+      if (res && res.tool_calls && res.tool_calls.length) msg.tool_calls = res.tool_calls;
+      if (res && res.aborted) {
+        msg.aborted = true;
+        session.updatedAt = Date.now();
+        saveSessions();
+        renderMessages();
+        return;
+      }
+      if (!msg.content && !(msg.tool_calls && msg.tool_calls.length)) msg.content = '(빈 응답)';
+      session.updatedAt = Date.now();
+      saveSessions();
+      renderMessages();
+      scrollToBottomIfNeeded();
+
+      if (!msg.tool_calls || !msg.tool_calls.length) return;
+
+      // 쓰기 전 확인 옵션: gh_write_file 호출이 있으면 승인 대기
+      var writeCall = null;
+      for (var w = 0; w < msg.tool_calls.length; w++) {
+        if (msg.tool_calls[w].function && msg.tool_calls[w].function.name === 'gh_write_file') { writeCall = msg.tool_calls[w]; break; }
+      }
+      if (state.settings.gh.confirmWrite && writeCall) {
+        var paused = await preparePending(session, writeCall);
+        if (paused) {
+          saveSessions();
+          renderMessages();
+          scrollToBottomIfNeeded(true);
+          return; // 승인/취소를 기다림
+        }
+      }
+
+      for (var i = 0; i < msg.tool_calls.length; i++) {
+        if (state.abortCtrl && state.abortCtrl.signal.aborted) break;
+        await executeToolCall(session, msg.tool_calls[i]);
+        renderMessages();
+        scrollToBottomIfNeeded();
+      }
+    }
+    session.messages.push({
+      role: 'note',
+      content: '도구 호출 ' + CS.MAX_ROUNDS + '라운드 한도에 도달해서 멈췄어요. 계속하려면 “계속”이라고 보내 주세요.',
+      mid: uid(), ts: Date.now()
+    });
+    session.updatedAt = Date.now();
+    saveSessions();
+    renderMessages();
+  }
+
+  async function sendMessage(raw) {
+    var text = String(raw == null ? '' : raw).trim();
+    if (!text || state.busy) return;
+    var session = currentSession();
+    if (!session) session = newSession();
+    if (session.pending) { toast('커밋 승인 또는 취소를 먼저 눌러 주세요'); return; }
+    session.messages.push({ role: 'user', content: text, mid: uid(), ts: Date.now() });
+    if (session.title === '새 대화') session.title = text.replace(/\s+/g, ' ').slice(0, 32);
+    session.updatedAt = Date.now();
+    state.turnRound = 0;
+    el.input.value = '';
+    autoGrow();
+    saveSessions();
+    renderAll();
+    scrollToBottom(true);
+    startBusy();
+    try {
+      await driveAgent(session);
+    } catch (e) {
+      handleRunError(session, e);
+      renderMessages();
+    } finally {
+      endBusy();
+    }
+  }
+
+  async function confirmWrite() {
+    var session = currentSession();
+    if (!session || !session.pending || state.busy) return;
+    var p = session.pending;
+    session.pending = null;
+    saveSessions();
+    renderMessages();
+    startBusy();
+    try {
+      await executeToolCall(session, p.call);
+      renderMessages();
+      scrollToBottomIfNeeded();
+      await driveAgent(session);
+    } catch (e) {
+      handleRunError(session, e);
+      renderMessages();
+    } finally {
+      endBusy();
+    }
+  }
+
+  async function cancelWrite() {
+    var session = currentSession();
+    if (!session || !session.pending || state.busy) return;
+    var p = session.pending;
+    session.pending = null;
+    pushToolMessage(session, p.call, 'gh_write_file',
+      JSON.stringify({ ok: false, cancelled: true, error: '사용자가 커밋을 취소했어요.' }),
+      { ok: false, blocked: false, label: toolLabel('gh_write_file'), target: p.args.path || '', summary: '사용자가 커밋을 취소했어요', detailsText: '사용자가 커밋을 취소했어요.', diff: null });
+    saveSessions();
+    renderMessages();
+    scrollToBottomIfNeeded();
+    startBusy();
+    try {
+      await driveAgent(session);
+    } catch (e) {
+      handleRunError(session, e);
+      renderMessages();
+    } finally {
+      endBusy();
+    }
+  }
+
+  /* ────────────────────────────── 렌더: 메시지 ────────────────────────────── */
+  var TRASH_SVG = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>';
+
+  function pendingCardHtml(p) {
+    var args = p.args || {};
+    var oldText = p.oldContent;
+    var stats = CS.diffStats(oldText, String(args.content == null ? '' : args.content));
+    var diffHtml = CS.diffLines(oldText, String(args.content == null ? '' : args.content), 140);
+    return '<div class="pending-box">' +
+      '<div class="pending-title">커밋 전 확인</div>' +
+      '<div class="pending-meta">' +
+      '<div><span class="k">repo</span> <b>' + esc(args.repo || state.settings.gh.repo || '') + '</b></div>' +
+      '<div><span class="k">path</span> <b>' + esc(args.path || '') + '</b>' + (p.exists ? '' : ' <span class="pill">새 파일</span>') + '</div>' +
+      '<div><span class="k">branch</span> <b>' + esc(args.branch || state.settings.gh.branch || '기본 브랜치') + '</b></div>' +
+      '<div><span class="k">message</span> ' + esc(args.message || '(메시지 없음)') + '</div>' +
+      '<div class="diff-stats"><span class="add">+' + stats.added + '</span> <span class="del">−' + stats.removed + '</span> · ' + fmtSize(new TextEncoder().encode(String(args.content || '')).length) + '</div>' +
+      '</div>' +
+      '<div class="diff-wrap">' + diffHtml + '</div>' +
+      '<div class="pending-actions">' +
+      '<button type="button" class="btn-primary" data-action="confirm-write">커밋하기</button>' +
+      '<button type="button" class="btn-ghost" data-action="cancel-write">취소</button>' +
+      '</div></div>';
+  }
+
+  /* 아티팩트 다운로드 버튼 + Release 페이지 링크 (도구 카드 · 빌드 로그 모달 공용) */
+  function artifactsHtml(artifacts, repo) {
+    if (!artifacts || !artifacts.length) return '';
+    var relRepo = repo || state.settings.gh.repo || '';
+    var html = '<div class="artifact-box"><div class="artifact-head">📦 아티팩트</div>';
+    artifacts.forEach(function (a) {
+      var url = a.archive_download_url || '';
+      html += '<button type="button" class="artifact-btn" data-action="download-artifact" data-art-id="' + esc(a.id) + '" data-art-name="' + esc(a.name) + '" data-art-url="' + esc(url) + '" data-art-repo="' + esc(relRepo) + '"' + (a.expired ? ' disabled' : '') + '>' +
+        '⬇ ' + esc(a.name) + '.zip <small>' + fmtSize(a.size_in_bytes) + (a.expired ? ' · 만료됨' : '') + '</small></button>';
+    });
+    if (relRepo) {
+      html += '<a class="link-inline" href="https://github.com/' + esc(relRepo) + '/releases" target="_blank" rel="noopener noreferrer">Release 페이지 바로가기 ↗</a>';
+    }
+    html += '</div>';
+    return html;
+  }
+
+  function toolCardHtml(call, toolMsg, pending) {
+    var name = call.function && call.function.name;
+    var args = safeParse(call.function && call.function.arguments) || {};
+    var label = toolLabel(name);
+    var target = targetFromArgs(name, args);
+    var cls = 'running', stateText = '실행 중…', summary = '';
+    if (pending) {
+      cls = 'pending'; stateText = '승인 대기';
+    } else if (toolMsg) {
+      var meta = toolMsg.meta || {};
+      if (meta.blocked) { cls = 'blocked'; stateText = '차단됨'; }
+      else if (meta.ok) { cls = 'ok'; stateText = '완료'; }
+      else { cls = 'err'; stateText = '실패'; }
+      summary = meta.summary || '';
+    }
+    var html = '<div class="toolcard ' + cls + '" data-call-id="' + esc(call.id || '') + '">' +
+      '<div class="tool-head">' +
+      '<span class="tool-dot"></span>' +
+      '<span class="tool-name">' + esc(label) + '</span>' +
+      (target ? '<span class="tool-target">' + esc(target) + '</span>' : '') +
+      '<span class="tool-state">' + esc(stateText) + '</span>' +
+      '</div>' +
+      (summary && !pending ? '<div class="tool-summary">' + esc(summary) + '</div>' : '');
+    if (pending) {
+      html += pendingCardHtml(pending);
+    } else if (toolMsg && toolMsg.meta) {
+      var meta2 = toolMsg.meta;
+      var hasDiff = meta2.diff && (meta2.diff.old !== undefined);
+      var hasDetails = (meta2.detailsText != null && meta2.detailsText !== '') || hasDiff;
+      if (meta2.artifacts && meta2.artifacts.length) html += artifactsHtml(meta2.artifacts, null);
+      if (hasDetails) {
+        var togLabel = name === 'gh_read_file' ? '파일 내용 보기' : (name === 'gh_write_file' && hasDiff ? 'diff · 자세히' : '자세히');
+        html += '<button type="button" class="tool-toggle" data-action="toggle-details" data-label="' + esc(togLabel) + '">' + esc(togLabel) + '</button>' +
+          '<div class="tool-details" hidden>';
+        if (hasDiff) html += '<div class="diff-wrap">' + CS.diffLines(meta2.diff.old, meta2.diff.new, 140) + '</div>';
+        if (meta2.detailsText) html += '<pre class="tool-pre">' + esc(truncate(meta2.detailsText, 30000)) + '</pre>';
+        html += '</div>';
+      }
+    }
+    html += '</div>';
+    return html;
+  }
+
+  function noteHtml(m) {
+    return '<div class="note' + (m.error ? ' error' : '') + '">' + esc(m.content) + '</div>';
+  }
+
+  function messageHtml(m) {
+    if (m.role === 'user') {
+      return '<div class="msg user" data-mid="' + esc(m.mid || '') + '"><div class="bubble">' + esc(m.content).replace(/\n/g, '<br>') + '</div></div>';
+    }
+    if (m.role === 'assistant') {
+      var html = '<div class="msg assistant" data-mid="' + esc(m.mid || '') + '"><div class="avatar" aria-hidden="true">CS</div><div class="body">';
+      if (m.streaming && !m.content && !(m.tool_calls && m.tool_calls.length)) {
+        html += '<div class="md"><span class="typing"><i></i><i></i><i></i></span></div>';
+      } else {
+        if (m.content) html += '<div class="md">' + CS.renderMarkdown(m.content) + (m.streaming ? '<span class="cursor"></span>' : '') + '</div>';
+        if (m.tool_calls && m.tool_calls.length) {
+          html += '<div class="toolcards">';
+          m.tool_calls.forEach(function (call) {
+            var toolMsg = null;
+            for (var i = 0; i < currentMessages().length; i++) {
+              var x = currentMessages()[i];
+              if (x.role === 'tool' && x.tool_call_id === call.id) { toolMsg = x; break; }
+            }
+            var session = currentSession();
+            var pending = (session && session.pending && session.pending.tool_call_id === call.id) ? session.pending : null;
+            html += toolCardHtml(call, toolMsg, pending);
+          });
+          html += '</div>';
+        }
+        if (m.aborted) html += '<div class="msg-note">■ 중단됨</div>';
+        if (m.error) html += '<div class="msg-error">' + esc(m.error) + '</div>';
+      }
+      html += '</div></div>';
+      return html;
+    }
+    if (m.role === 'note') return noteHtml(m);
+    return '';
+  }
+
+  var renderingMessages = [];
+  function currentMessages() {
+    var s = currentSession();
+    return (s && s.messages) || renderingMessages;
+  }
+
+  function renderMessages() {
+    var s = currentSession();
+    if (!s) { el.messages.innerHTML = ''; return; }
+    // 같은 tool_call_id를 가진 tool 메시지는 카드 안에서만 보여 준다
+    var toolIds = {};
+    s.messages.forEach(function (m) {
+      if (m.role === 'assistant' && m.tool_calls) m.tool_calls.forEach(function (c) { toolIds[c.id] = true; });
+    });
+    var html = '';
+    s.messages.forEach(function (m) {
+      if (m.role === 'tool') return;
+      html += messageHtml(m);
+    });
+    el.messages.innerHTML = html;
+    el.welcome.hidden = s.messages.length > 0;
+    el.statusLine.hidden = !state.statusText;
+    el.statusLine.textContent = state.statusText || '';
+  }
+
+  function scrollToBottom(force) {
+    el.chatScroll.scrollTop = el.chatScroll.scrollHeight;
+  }
+  function scrollToBottomIfNeeded(force) {
+    var sc = el.chatScroll;
+    var near = (sc.scrollHeight - sc.scrollTop - sc.clientHeight) < 140;
+    if (force || near) sc.scrollTop = sc.scrollHeight;
+  }
+
+  function renderTopbar() {
+    var p = presetNow();
+    el.presetLabel.textContent = p.name;
+    el.modelLabel.textContent = modelNow() || '모델 없음';
+    el.composerFoot.textContent = '키는 이 브라우저에만 저장돼요 · v' + CS.APP_VERSION;
+  }
+
+  function renderComposer() {
+    if (state.busy) {
+      el.btnSend.classList.add('stop');
+      el.btnSend.setAttribute('aria-label', '중단');
+      el.btnSend.setAttribute('title', '중단');
+      el.btnSend.innerHTML = '<svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>';
+    } else {
+      el.btnSend.classList.remove('stop');
+      el.btnSend.setAttribute('aria-label', '보내기');
+      el.btnSend.setAttribute('title', '보내기');
+      el.btnSend.innerHTML = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>';
+    }
+  }
+
+  function renderAll() {
+    renderTopbar();
+    renderMessages();
+    renderComposer();
+  }
+
+  function autoGrow() {
+    var t = el.input;
+    t.style.height = 'auto';
+    t.style.height = Math.min(t.scrollHeight, 132) + 'px';
+  }
+
+  /* ────────────────────────────── 렌더: 설정 시트 ────────────────────────────── */
+  function renderPresetChips() {
+    el.presetChips.innerHTML = CS.PRESET_ORDER.map(function (id) {
+      var p = CS.PRESETS[id];
+      return '<button type="button" class="chip' + (state.settings.preset === id ? ' on' : '') + '" data-preset="' + id + '">' + esc(p.name) + '</button>';
+    }).join('');
+  }
+  function renderModelChips() {
+    var p = presetNow();
+    var cur = modelNow();
+    if (!p.models.length) {
+      el.modelChips.innerHTML = '<span class="hint">Custom 프리셋은 모델 ID를 직접 입력해요</span>';
+      return;
+    }
+    el.modelChips.innerHTML = p.models.map(function (m, i) {
+      var badge = i === 0 ? '<span class="chip-badge">기본 1순위</span>' : (i === 1 ? '<span class="chip-badge">추천 2순위</span>' : '');
+      return '<button type="button" class="chip model-chip' + (cur === m ? ' on' : '') + '" data-model="' + esc(m) + '">' + esc(m) + badge + '</button>';
+    }).join('');
+  }
+  function renderRepoSelects() {
+    var repos = state.settings.gh.repos || [];
+    var cur = state.settings.gh.repo || '';
+    var opts = '<option value="">저장소를 선택하세요</option>' + repos.map(function (r) {
+      return '<option value="' + esc(r.full_name) + '"' + (r.full_name === cur ? ' selected' : '') + '>' + esc(r.full_name) + (r.private ? ' (비공개)' : '') + '</option>';
+    }).join('');
+    if (cur && !repos.some(function (r) { return r.full_name === cur; })) {
+      opts += '<option value="' + esc(cur) + '" selected>' + esc(cur) + '</option>';
+    }
+    el.setGhRepo.innerHTML = opts;
+    el.ghRepoSelect.innerHTML = opts;
+  }
+
+  function renderSettings() {
+    var s = state.settings;
+    var p = presetNow();
+    renderPresetChips();
+    el.presetDesc.textContent = p.desc;
+    el.setBaseUrl.readOnly = false;
+    el.setBaseUrl.value = baseUrlNow();
+    el.setBaseUrl.placeholder = s.preset === 'custom' ? 'https://…/v1' : p.baseUrl;
+    el.btnResetBaseUrl.hidden = s.preset === 'custom';
+    el.veniceOpts.hidden = s.preset !== 'venice';
+    el.setVeniceNoSys.checked = s.veniceNoSystemPrompt !== false;
+    el.setVeniceMaxTokens.value = String(s.veniceMaxTokens || 0);
+    el.setApiKey.value = s.apiKeys[s.preset] || '';
+    el.setApiKey.placeholder = p.keyHint;
+    renderModelChips();
+    el.setModel.value = modelNow();
+    el.setGhPat.value = s.gh.pat || '';
+    renderRepoSelects();
+    el.setGhBranch.value = s.gh.branch || '';
+    el.setConfirmWrite.checked = !!s.gh.confirmWrite;
+    el.setGhApiBase.value = s.gh.apiBase || 'https://api.github.com';
+    el.setSystemPrompt.value = s.systemPrompt || CS.DEFAULT_SYSTEM_PROMPT;
+    el.aboutVersion.textContent = 'v' + CS.APP_VERSION;
+  }
+
+  function flashSaved() {
+    if (!el.saveHint) return;
+    el.saveHint.textContent = '저장됨 · 이 브라우저에만';
+    el.saveHint.classList.add('on');
+    clearTimeout(flashSaved._t);
+    flashSaved._t = setTimeout(function () {
+      el.saveHint.textContent = '이 브라우저에만 저장됨';
+      el.saveHint.classList.remove('on');
+    }, 1500);
+  }
+
+  async function loadReposForSettings() {
+    var hintEls = [el.repoLoadHint, el.ghSheetStatus];
+    hintEls.forEach(function (h) { if (h) { h.textContent = '저장소를 불러오는 중…'; } });
+    try {
+      if (!state.settings.gh.pat) throw new Error('먼저 GitHub Personal Access Token을 넣어 주세요');
+      var res = await CS.github.listRepos(ghCfg(), { per_page: 100 });
+      state.settings.gh.repos = res.repos.map(function (r) { return { full_name: r.full_name, private: r.private, default_branch: r.default_branch }; });
+      if (!state.settings.gh.repo && res.repos.length) state.settings.gh.repo = res.repos[0].full_name;
+      saveSettings();
+      renderRepoSelects();
+      hintEls.forEach(function (h) { if (h) h.textContent = res.repos.length + '개 저장소를 불러왔어요'; });
+      if (state.settings.gh.repo) {
+        el.setGhRepo.value = state.settings.gh.repo;
+        el.ghRepoSelect.value = state.settings.gh.repo;
+      }
+    } catch (e) {
+      hintEls.forEach(function (h) { if (h) h.textContent = e.message || String(e); });
+    }
+  }
+
+  /* ────────────────────────────── 렌더: GitHub 시트 ────────────────────────────── */
+  function ghStatusText() {
+    if (!state.settings.gh.pat) return 'GitHub 토큰이 없어요. 설정에서 Personal Access Token을 넣어 주세요.';
+    if (!state.settings.gh.repo) return '저장소를 선택해 주세요.';
+    return '연결됨 · ' + state.settings.gh.repo + (state.settings.gh.branch ? ' · ' + state.settings.gh.branch : '');
+  }
+
+  function renderGithubSheet() {
+    renderRepoSelects();
+    el.ghSheetStatus.textContent = ghStatusText();
+    var tab = state.gh.tab;
+    el.ghTabFiles.classList.toggle('on', tab === 'files');
+    el.ghTabActions.classList.toggle('on', tab === 'actions');
+    el.ghFilesPanel.hidden = tab !== 'files';
+    el.ghActionsPanel.hidden = tab !== 'actions';
+    if (tab === 'files') renderGhFiles();
+    else renderGhActions();
+  }
+
+  function renderGhFiles() {
+    var g = state.gh;
+    el.ghCrumb.textContent = '/' + (g.path || '');
+    if (g.loading) { el.ghFileList.innerHTML = '<div class="gh-empty">불러오는 중…</div>'; return; }
+    if (g.error) { el.ghFileList.innerHTML = '<div class="gh-empty err">' + esc(g.error) + '</div>'; return; }
+    if (!g.files) {
+      el.ghFileList.innerHTML = '<div class="gh-empty">' + (state.settings.gh.repo && state.settings.gh.pat ? '폴더를 불러오려면 새로고침을 누르세요.' : '저장소와 토큰을 먼저 설정해 주세요.') + '</div>';
+      return;
+    }
+    if (!g.files.entries.length) { el.ghFileList.innerHTML = '<div class="gh-empty">빈 폴더예요</div>'; return; }
+    el.ghFileList.innerHTML = g.files.entries.map(function (e) {
+      return '<button type="button" class="gh-row" data-ghfile="' + esc(e.path) + '" data-ghtype="' + esc(e.type) + '">' +
+        '<span class="gh-ico">' + (e.type === 'dir' ? '📁' : '📄') + '</span>' +
+        '<span class="gh-row-name">' + esc(e.name) + '</span>' +
+        '<span class="gh-row-meta">' + (e.type === 'dir' ? '폴더' : fmtSize(e.size)) + '</span>' +
+        '</button>';
+    }).join('');
+  }
+
+  function renderGhActions() {
+    var g = state.gh;
+    if (el.ghReleasesLink) {
+      el.ghReleasesLink.href = state.settings.gh.repo ? ('https://github.com/' + state.settings.gh.repo + '/releases') : '#';
+      el.ghReleasesLink.hidden = !state.settings.gh.repo;
+    }
+    if (g.loading) {
+      el.ghWorkflowList.innerHTML = '<div class="gh-empty">불러오는 중…</div>';
+      el.ghRunList.innerHTML = '';
+      return;
+    }
+    if (g.error) {
+      el.ghWorkflowList.innerHTML = '<div class="gh-empty err">' + esc(g.error) + '</div>';
+      el.ghRunList.innerHTML = '';
+      return;
+    }
+    if (!g.workflows) {
+      el.ghWorkflowList.innerHTML = '<div class="gh-empty">' + (state.settings.gh.repo && state.settings.gh.pat ? 'Actions를 불러오려면 새로고침을 누르세요.' : '저장소와 토큰을 먼저 설정해 주세요.') + '</div>';
+      el.ghRunList.innerHTML = '';
+      return;
+    }
+    el.ghWorkflowList.innerHTML = (g.workflows.workflows.length ? g.workflows.workflows.map(function (w) {
+      return '<div class="gh-row static"><span class="gh-ico">⚙</span><span class="gh-row-name">' + esc(w.name) + '</span><span class="gh-row-meta">' + esc(w.state) + '</span></div>';
+    }).join('') : '<div class="gh-empty">워크플로가 없어요</div>');
+    var runs = g.runs ? g.runs.runs : [];
+    el.ghRunList.innerHTML = runs.length ? runs.map(function (r) {
+      var cls = r.conclusion === 'success' ? 'ok' : (r.conclusion && r.conclusion !== 'success' && r.status === 'completed' ? 'fail' : (r.status === 'in_progress' || r.status === 'queued' ? 'run' : ''));
+      var mark = r.conclusion === 'success' ? '✓' : (cls === 'fail' ? '✗' : (cls === 'run' ? '…' : '·'));
+      return '<button type="button" class="gh-row run ' + cls + '" data-run-id="' + esc(r.id) + '">' +
+        '<span class="gh-ico">' + mark + '</span>' +
+        '<span class="gh-row-name">' + esc(r.name) + ' <small>#' + esc(r.run_number || r.id) + '</small><small class="gh-run-sub">' + esc(r.head_branch || '') + ' · ' + esc(r.conclusion || r.status) + ' · ' + esc(fmtTime(r.updated_at || r.created_at)) + '</small></span>' +
+        '<span class="gh-row-meta">로그</span></button>';
+    }).join('') : '<div class="gh-empty">실행 기록이 없어요</div>';
+  }
+
+  async function ghLoadFiles(path) {
+    if (!state.settings.gh.repo || !state.settings.gh.pat) { renderGhFiles(); return; }
+    state.gh.path = path || '';
+    state.gh.loading = true; state.gh.error = ''; state.gh.files = null;
+    renderGithubSheet();
+    try {
+      var res = await CS.github.listFiles(ghCfg(), { repo: state.settings.gh.repo, path: state.gh.path, ref: state.settings.gh.branch || undefined });
+      state.gh.files = res;
+    } catch (e) {
+      state.gh.error = e.message || String(e);
+    }
+    state.gh.loading = false;
+    renderGithubSheet();
+  }
+
+  async function ghLoadActions() {
+    if (!state.settings.gh.repo || !state.settings.gh.pat) { renderGhActions(); return; }
+    state.gh.loading = true; state.gh.error = '';
+    renderGithubSheet();
+    try {
+      var out = await Promise.all([
+        CS.github.listWorkflows(ghCfg(), { repo: state.settings.gh.repo }),
+        CS.github.listRuns(ghCfg(), { repo: state.settings.gh.repo, per_page: 10 })
+      ]);
+      state.gh.workflows = out[0];
+      state.gh.runs = out[1];
+    } catch (e) {
+      state.gh.error = e.message || String(e);
+    }
+    state.gh.loading = false;
+    renderGithubSheet();
+  }
+
+  /* ────────────────────────────── 파일 모달 ────────────────────────────── */
+  async function openFileModal(path) {
+    state.gh.currentFile = { path: path, sha: '', content: '' };
+    state.gh.editing = false;
+    el.fileTitle.textContent = path;
+    el.fileMeta.textContent = '불러오는 중…';
+    el.fileView.textContent = '';
+    el.fileView.hidden = false;
+    el.fileEdit.hidden = true;
+    el.fileEdit.value = '';
+    el.fileMsg.hidden = true;
+    el.btnFileCommit.hidden = true;
+    el.btnFileEdit.hidden = false;
+    el.btnFileEdit.textContent = '편집';
+    el.btnFileEdit.disabled = true;
+    el.fileStatus.textContent = '';
+    openOverlay('fileOverlay');
+    try {
+      var res = await CS.github.readFile(ghCfg(), { repo: state.settings.gh.repo, path: path, ref: state.settings.gh.branch || undefined });
+      state.gh.currentFile = { path: res.path, sha: res.sha, content: res.content };
+      el.fileMeta.textContent = fmtSize(res.size) + ' · sha ' + String(res.sha || '').slice(0, 7) + (res.truncated ? ' · 앞부분만 표시' : '');
+      el.fileView.textContent = res.content || '(빈 파일)';
+      el.btnFileEdit.disabled = false;
+    } catch (e) {
+      el.fileMeta.textContent = '';
+      el.fileView.textContent = '불러오지 못했어요: ' + (e.message || e);
+    }
+  }
+
+  function toggleFileEdit(on) {
+    var f = state.gh.currentFile;
+    if (!f) return;
+    state.gh.editing = !!on;
+    if (on) {
+      el.fileEdit.value = el.fileView.textContent === '(빈 파일)' ? '' : (f.content || '');
+      el.fileEdit.hidden = false;
+      el.fileView.hidden = true;
+      el.fileMsg.hidden = false;
+      el.fileMsg.value = 'Update ' + f.path;
+      el.btnFileCommit.hidden = false;
+      el.btnFileEdit.textContent = '취소';
+    } else {
+      el.fileEdit.hidden = true;
+      el.fileView.hidden = false;
+      el.fileMsg.hidden = true;
+      el.btnFileCommit.hidden = true;
+      el.btnFileEdit.textContent = '편집';
+    }
+  }
+
+  async function commitManualFile() {
+    var f = state.gh.currentFile;
+    if (!f) return;
+    var content = el.fileEdit.value;
+    var msg = el.fileMsg.value.trim() || ('Update ' + f.path);
+    var guard = scanSecret(content);
+    if (guard) { el.fileStatus.textContent = '커밋 차단됨: 내용에 ' + guard + '이(가) 들어 있어요.'; return; }
+    el.btnFileCommit.disabled = true;
+    el.fileStatus.textContent = '커밋하는 중…';
+    try {
+      var res = await CS.github.writeFile(ghCfg(), {
+        repo: state.settings.gh.repo, path: f.path, content: content, message: msg,
+        branch: state.settings.gh.branch || undefined, sha: f.sha || undefined
+      });
+      f.sha = ''; f.content = content;
+      try {
+        var again = await CS.github.readFile(ghCfg(), { repo: state.settings.gh.repo, path: f.path, ref: state.settings.gh.branch || undefined });
+        f.sha = again.sha; f.content = again.content;
+      } catch (e2) { /* 다음 커밋 때 writeFile이 SHA를 다시 조회한다 */ }
+      el.fileStatus.textContent = '커밋 완료 · ' + String(res.commit || '').slice(0, 7) + ' · ' + res.branch;
+      toast('커밋했어요 · ' + String(res.commit || '').slice(0, 7));
+      toggleFileEdit(false);
+      el.fileView.textContent = content || '(빈 파일)';
+      el.fileMeta.textContent = fmtSize(new TextEncoder().encode(content).length) + ' · 새 커밋 ' + String(res.commit || '').slice(0, 7);
+      if (state.gh.tab === 'files') ghLoadFiles(state.gh.path);
+    } catch (e) {
+      el.fileStatus.textContent = e.message || String(e);
+    }
+    el.btnFileCommit.disabled = false;
+  }
+
+  /* ────────────────────────────── 로그 모달 ────────────────────────────── */
+  async function openRunLogs(runId) {
+    el.logTitle.textContent = '빌드 로그' + (runId ? ' · #' + runId : ' · 최신 실행');
+    el.logSummary.innerHTML = '<div class="gh-empty">로그를 불러오는 중…</div>';
+    el.logView.textContent = '';
+    el.logArtifacts.innerHTML = '';
+    openOverlay('logOverlay');
+    try {
+      var res = await CS.github.getRunLogs(ghCfg(), { repo: state.settings.gh.repo, run_id: runId || undefined });
+      if (res.found === false) {
+        el.logSummary.innerHTML = '<div class="gh-empty">' + esc(res.message) + '</div>';
+        return;
+      }
+      changeLogTitle('빌드 로그 · #' + (res.run.run_number || res.run.id) + ' · ' + res.conclusion);
+      var meta = buildMeta('gh_get_run_logs', {}, res);
+      el.logSummary.innerHTML = '<div class="log-head ' + (res.success ? 'ok' : 'fail') + '">' + esc(res.summary) + '</div>';
+      el.logArtifacts.innerHTML = artifactsHtml(res.artifacts, res.repo);
+      el.logView.textContent = meta.detailsText;
+    } catch (e) {
+      el.logSummary.innerHTML = '<div class="gh-empty err">' + esc(e.message || String(e)) + '</div>';
+    }
+  }
+  function changeLogTitle(t) { el.logTitle.textContent = t; }
+
+  /* ────────────────────────────── 시트 열기/닫기 ────────────────────────────── */
+  function openOverlay(id) {
+    var node = document.getElementById(id);
+    if (!node) return;
+    node.hidden = false;
+    // 다음 프레임에 open 클래스 (전환 애니메이션)
+    requestAnimationFrame(function () { node.classList.add('open'); });
+    document.body.classList.add('no-scroll');
+  }
+  function closeOverlay(id) {
+    var node = document.getElementById(id);
+    if (!node) return;
+    node.classList.remove('open');
+    node.hidden = true;
+    if (!$$('.overlay:not([hidden])').length) document.body.classList.remove('no-scroll');
+  }
+  function closeAllOverlays() {
+    ['settingsOverlay', 'githubOverlay', 'historyOverlay', 'fileOverlay', 'logOverlay', 'updateOverlay'].forEach(closeOverlay);
+  }
+
+  function openSettings() {
+    renderSettings();
+    clearHintReset();
+    el.repoLoadHint.textContent = '';
+    openOverlay('settingsOverlay');
+  }
+  function openGithub() {
+    renderGithubSheet();
+    openOverlay('githubOverlay');
+    if (state.settings.gh.pat && state.settings.gh.repo) {
+      if (state.gh.tab === 'files' && !state.gh.files && !state.gh.loading) ghLoadFiles(state.gh.path);
+      if (state.gh.tab === 'actions' && !state.gh.workflows && !state.gh.loading) ghLoadActions();
+    }
+  }
+  function openHistory() {
+    renderHistoryList();
+    openOverlay('historyOverlay');
+  }
+
+  function renderHistoryList() {
+    var list = state.sessions.slice().sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); });
+    el.historyList.innerHTML = list.map(function (s) {
+      var count = (s.messages || []).filter(function (m) { return m.role === 'user'; }).length;
+      return '<div class="hist-item' + (s.id === state.activeId ? ' on' : '') + '" data-sid="' + esc(s.id) + '">' +
+        '<button type="button" class="hist-main" data-switch="' + esc(s.id) + '">' +
+        '<span class="hist-title">' + esc(s.title || '새 대화') + '</span>' +
+        '<span class="hist-sub">' + esc(fmtTime(s.updatedAt)) + ' · ' + count + '개 질문</span></button>' +
+        '<button type="button" class="hist-del" data-del="' + esc(s.id) + '" aria-label="삭제">' + TRASH_SVG + '</button>' +
+        '</div>';
+    }).join('') || '<div class="gh-empty">대화가 없어요</div>';
+  }
+
+  function switchSession(id) {
+    if (state.busy) stopGeneration();
+    if (!findSession(id)) return;
+    state.activeId = id;
+    state.turnRound = 0;
+    saveSessions();
+    closeOverlay('historyOverlay');
+    renderAll();
+    scrollToBottom(true);
+  }
+  function deleteSession(id) {
+    var idx = -1;
+    for (var i = 0; i < state.sessions.length; i++) if (state.sessions[i].id === id) { idx = i; break; }
+    if (idx === -1) return;
+    state.sessions.splice(idx, 1);
+    if (!state.sessions.length) newSession(false);
+    if (state.activeId === id) { state.activeId = state.sessions[0].id; state.turnRound = 0; }
+    saveSessions();
+    renderHistoryList();
+    renderAll();
+  }
+
+  function clearAllSessions() {
+    state.sessions = [];
+    newSession(false);
+    saveSessions();
+    renderAll();
+    renderHistoryList();
+  }
+
+  /* ────────────────────────────── 업데이트 / 서비스 워커 ────────────────────────────── */
+  function initSW() {
+    if (!('serviceWorker' in navigator)) return;
+    navigator.serviceWorker.register('./sw.js', { scope: './', updateViaCache: 'none' }).then(function (reg) {
+      state.reg = reg;
+      if (reg.waiting) showUpdateSheet(reg.waiting);
+      reg.addEventListener('updatefound', function () {
+        var sw = reg.installing;
+        if (!sw) return;
+        sw.addEventListener('statechange', function () {
+          if (sw.state === 'installed' && navigator.serviceWorker.controller) showUpdateSheet(sw);
+        });
+      });
+      reg.update().catch(function () {});
+      setInterval(function () { if (!document.hidden) reg.update().catch(function () {}); }, 60000);
+      document.addEventListener('visibilitychange', function () { if (!document.hidden) reg.update().catch(function () {}); });
+    }).catch(function () {});
+    var refreshing = false;
+    var hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener('controllerchange', function () {
+      // 첫 설치(clients.claim)는 새로고침하지 않는다. 업데이트로 제어자가 바뀔 때만 다시 연다.
+      if (!hadController) { hadController = true; return; }
+      if (refreshing) return;
+      refreshing = true;
+      location.reload();
+    });
+  }
+
+  function askSwVersion(sw) {
+    return new Promise(function (resolve) {
+      try {
+        var mc = new MessageChannel();
+        var t = setTimeout(function () { resolve(''); }, 900);
+        mc.port1.onmessage = function (ev) { clearTimeout(t); resolve((ev.data && ev.data.version) || ''); };
+        sw.postMessage({ type: 'GET_VERSION' }, [mc.port2]);
+      } catch (e) { resolve(''); }
+    });
+  }
+
+  async function showUpdateSheet(sw) {
+    state.swWaiting = sw;
+    var v = await askSwVersion(sw);
+    el.updateTitle.textContent = '새 버전 준비됨' + (v ? ' · v' + v : '');
+    el.updateText.textContent = '업데이트하면 새 코드로 다시 열려요. 대화와 설정은 그대로 남아요.';
+    el.btnUpdateNow.textContent = '지금 업데이트';
+    el.btnUpdateLater.hidden = false;
+    el.btnUpdateNow.onclick = function () {
+      try { localStorage.setItem(CS.STORAGE_KEYS.updatedTo, v || 'new'); } catch (e) {}
+      if (sw) sw.postMessage({ type: 'SKIP_WAITING' });
+      closeOverlay('updateOverlay');
+    };
+    el.btnUpdateLater.onclick = function () { closeOverlay('updateOverlay'); };
+    openOverlay('updateOverlay');
+  }
+
+  function showUpdatedToast() {
+    var v = '';
+    try { v = localStorage.getItem(CS.STORAGE_KEYS.updatedTo) || ''; localStorage.removeItem(CS.STORAGE_KEYS.updatedTo); } catch (e) {}
+    if (!v) return;
+    el.updateTitle.textContent = '업데이트 완료' + (v && v !== 'new' ? ' · v' + v : '');
+    el.updateText.textContent = '최신 버전으로 열었어요. 대화와 설정은 그대로예요.';
+    el.btnUpdateNow.textContent = '확인';
+    el.btnUpdateLater.hidden = true;
+    el.btnUpdateNow.onclick = function () { closeOverlay('updateOverlay'); };
+    openOverlay('updateOverlay');
+  }
+
+  async function checkUpdateNow() {
+    if (!state.reg) { el.updateStatus.textContent = '이 브라우저는 서비스 워커를 지원하지 않아요'; return; }
+    el.updateStatus.textContent = '확인 중…';
+    try {
+      await state.reg.update();
+      await new Promise(function (r) { setTimeout(r, 1500); });
+      var reg = state.reg;
+      if (reg.waiting) { showUpdateSheet(reg.waiting); el.updateStatus.textContent = '새 버전이 준비됐어요'; }
+      else if (reg.installing) { el.updateStatus.textContent = '새 버전을 내려받는 중이에요'; }
+      else { el.updateStatus.textContent = '지금이 최신 버전이에요 (v' + CS.APP_VERSION + ')'; }
+    } catch (e) { el.updateStatus.textContent = '업데이트 확인에 실패했어요'; }
+  }
+
+  /* ────────────────────────────── 아티팩트 다운로드 ────────────────────────────── */
+  async function downloadArtifactFromButton(btn) {
+    if (!btn || btn.disabled) return;
+    var name = btn.getAttribute('data-art-name') || 'artifact';
+    var url = btn.getAttribute('data-art-url') || '';
+    var id = btn.getAttribute('data-art-id') || '';
+    var repo = btn.getAttribute('data-art-repo') || state.settings.gh.repo;
+    btn.disabled = true;
+    var old = btn.textContent;
+    btn.textContent = '내려받는 중…';
+    try {
+      var res = await CS.github.downloadArtifact(ghCfg(), { archive_download_url: url, id: id, name: name, repo: repo });
+      toast('다운로드 시작 · ' + res.filename + ' (' + fmtSize(res.size) + ')');
+    } catch (e) {
+      toast('다운로드 실패 · ' + (e.message || e));
+    }
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+
+  /* ────────────────────────────── 복사 ────────────────────────────── */
+  async function copyText(text) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(text); return true; }
+    } catch (e) {}
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = text; ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      var ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch (e) { return false; }
+  }
+
+  /* ────────────────────────────── 이벤트 연결 ────────────────────────────── */
+  var clearAllArmed = 0;
+  function clearHintReset() {
+    clearAllArmed = 0;
+    el.btnClearAll.textContent = '대화 히스토리 모두 지우기';
+    el.btnClearAll.classList.remove('armed');
+    el.clearHint.textContent = '';
+  }
+
+  function bindEvents() {
+    // 상단바
+    el.btnHistory.addEventListener('click', openHistory);
+    el.btnModel.addEventListener('click', openSettings);
+    el.btnSettings.addEventListener('click', openSettings);
+    el.btnGithub.addEventListener('click', openGithub);
+    el.btnNew.addEventListener('click', function () {
+      if (state.busy) stopGeneration();
+      closeOverlay('historyOverlay');
+      newSession(true);
+      state.gh.files = null; state.gh.workflows = null; state.gh.runs = null; state.gh.path = '';
+      renderAll();
+      el.input.focus();
+    });
+
+    // 오버레이 닫기 (백드롭 · [data-close] · ✕) + 아티팩트 다운로드
+    document.addEventListener('click', function (ev) {
+      var dl = ev.target.closest && ev.target.closest('[data-action="download-artifact"]');
+      if (dl) { downloadArtifactFromButton(dl); return; }
+      var closer = ev.target.closest && ev.target.closest('[data-close]');
+      if (closer) {
+        var key = closer.getAttribute('data-close');
+        var map = { settings: 'settingsOverlay', github: 'githubOverlay', history: 'historyOverlay', file: 'fileOverlay', log: 'logOverlay', update: 'updateOverlay' };
+        if (map[key]) closeOverlay(map[key]);
+      }
+    });
+
+    // 메시지 영역 이벤트 위임
+    el.messages.addEventListener('click', function (ev) {
+      var t = ev.target;
+      var copyBtn = t.closest && t.closest('[data-action="copy-code"]');
+      if (copyBtn) {
+        var block = copyBtn.closest('.codeblock');
+        var code = block ? block.querySelector('pre code') : null;
+        if (code) {
+          copyText(code.textContent || '').then(function (ok) {
+            copyBtn.textContent = ok ? '복사됨' : '복사 실패';
+            setTimeout(function () { copyBtn.textContent = '복사'; }, 1200);
+          });
+        }
+        return;
+      }
+      if (t.closest && t.closest('[data-action="confirm-write"]')) { confirmWrite(); return; }
+      if (t.closest && t.closest('[data-action="cancel-write"]')) { cancelWrite(); return; }
+      var tog = t.closest && t.closest('[data-action="toggle-details"]');
+      if (tog) {
+        var card = tog.closest('.toolcard');
+        var det = card ? card.querySelector('.tool-details') : null;
+        if (det) {
+          det.hidden = !det.hidden;
+          var label = tog.getAttribute('data-label') || '자세히';
+          tog.textContent = det.hidden ? label : (label + ' · 접기');
+        }
+      }
+    });
+
+    // 제안 칩
+    $('#suggestChips').addEventListener('click', function (ev) {
+      var b = ev.target.closest('[data-suggest]');
+      if (b) sendMessage(b.getAttribute('data-suggest'));
+    });
+
+    // 입력창
+    el.input.addEventListener('input', autoGrow);
+    el.input.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+        ev.preventDefault();
+        sendMessage(el.input.value);
+      }
+    });
+    el.btnSend.addEventListener('click', function () {
+      if (state.busy) stopGeneration();
+      else sendMessage(el.input.value);
+    });
+
+    // ── 설정 시트
+    el.presetChips.addEventListener('click', function (ev) {
+      var b = ev.target.closest('[data-preset]');
+      if (!b) return;
+      var id = b.getAttribute('data-preset');
+      if (!CS.PRESETS[id]) return;
+      state.settings.preset = id;
+      saveSettings(); flashSaved();
+      renderSettings(); renderTopbar();
+    });
+    el.setBaseUrl.addEventListener('input', function () {
+      var v = el.setBaseUrl.value.trim();
+      if (state.settings.preset === 'custom') {
+        state.settings.customBaseUrl = el.setBaseUrl.value;
+      } else if (!v || stripSlash(v).toLowerCase() === stripSlash(presetNow().baseUrl).toLowerCase()) {
+        delete state.settings.baseUrlOverrides[state.settings.preset];
+      } else {
+        state.settings.baseUrlOverrides[state.settings.preset] = v;
+      }
+      saveSettings(); flashSaved(); renderTopbar();
+    });
+    el.btnResetBaseUrl.addEventListener('click', function () {
+      delete state.settings.baseUrlOverrides[state.settings.preset];
+      saveSettings(); flashSaved();
+      el.setBaseUrl.value = baseUrlNow();
+      renderTopbar();
+    });
+    el.setVeniceNoSys.addEventListener('change', function () {
+      state.settings.veniceNoSystemPrompt = !!el.setVeniceNoSys.checked;
+      saveSettings(); flashSaved();
+    });
+    el.setVeniceMaxTokens.addEventListener('input', function () {
+      var n = parseInt(el.setVeniceMaxTokens.value, 10);
+      state.settings.veniceMaxTokens = (isFinite(n) && n > 0) ? n : 0;
+      saveSettings(); flashSaved();
+    });
+    el.setApiKey.addEventListener('input', function () {
+      state.settings.apiKeys[state.settings.preset] = el.setApiKey.value;
+      saveSettings(); flashSaved();
+    });
+    el.modelChips.addEventListener('click', function (ev) {
+      var b = ev.target.closest('[data-model]');
+      if (!b) return;
+      state.settings.models[state.settings.preset] = b.getAttribute('data-model');
+      saveSettings(); flashSaved();
+      renderModelChips();
+      el.setModel.value = modelNow();
+      renderTopbar();
+    });
+    el.setModel.addEventListener('input', function () {
+      state.settings.models[state.settings.preset] = el.setModel.value.trim();
+      saveSettings(); flashSaved(); renderTopbar();
+      var cur = el.setModel.value.trim();
+      $$('.model-chip', el.modelChips).forEach(function (c) { c.classList.toggle('on', c.getAttribute('data-model') === cur); });
+    });
+    el.setGhPat.addEventListener('input', function () {
+      state.settings.gh.pat = el.setGhPat.value.trim();
+      saveSettings(); flashSaved();
+    });
+    el.setGhRepo.addEventListener('change', function () {
+      state.settings.gh.repo = el.setGhRepo.value;
+      saveSettings(); flashSaved();
+      state.gh.files = null; state.gh.workflows = null; state.gh.runs = null; state.gh.path = '';
+      el.ghRepoSelect.value = state.settings.gh.repo;
+    });
+    el.btnLoadRepos.addEventListener('click', loadReposForSettings);
+    el.setGhBranch.addEventListener('input', function () {
+      state.settings.gh.branch = el.setGhBranch.value.trim();
+      saveSettings(); flashSaved();
+    });
+    el.setConfirmWrite.addEventListener('change', function () {
+      state.settings.gh.confirmWrite = !!el.setConfirmWrite.checked;
+      saveSettings(); flashSaved();
+    });
+    el.setGhApiBase.addEventListener('change', function () {
+      state.settings.gh.apiBase = stripSlash(el.setGhApiBase.value) || 'https://api.github.com';
+      el.setGhApiBase.value = state.settings.gh.apiBase;
+      saveSettings(); flashSaved();
+    });
+    el.setSystemPrompt.addEventListener('input', function () {
+      state.settings.systemPrompt = el.setSystemPrompt.value;
+      saveSettings(); flashSaved();
+    });
+    el.btnResetPrompt.addEventListener('click', function () {
+      state.settings.systemPrompt = CS.DEFAULT_SYSTEM_PROMPT;
+      el.setSystemPrompt.value = CS.DEFAULT_SYSTEM_PROMPT;
+      saveSettings(); flashSaved();
+    });
+    el.btnClearAll.addEventListener('click', function () {
+      if (!clearAllArmed) {
+        clearAllArmed = 1;
+        el.btnClearAll.textContent = '한 번 더 누르면 모두 지워져요';
+        el.btnClearAll.classList.add('armed');
+        el.clearHint.textContent = '되돌릴 수 없어요';
+        clearTimeout(clearHintReset._t);
+        clearHintReset._t = setTimeout(clearHintReset, 4000);
+        return;
+      }
+      clearHintReset();
+      clearAllSessions();
+      flashSaved();
+      el.clearHint.textContent = '모두 지웠어요';
+    });
+    el.btnCheckUpdate.addEventListener('click', checkUpdateNow);
+
+    // ── GitHub 시트
+    el.ghTabFiles.addEventListener('click', function () { state.gh.tab = 'files'; renderGithubSheet(); if (!state.gh.files && !state.gh.loading) ghLoadFiles(state.gh.path); });
+    el.ghTabActions.addEventListener('click', function () { state.gh.tab = 'actions'; renderGithubSheet(); if (!state.gh.workflows && !state.gh.loading) ghLoadActions(); });
+    el.ghFilesRefresh.addEventListener('click', function () { ghLoadFiles(state.gh.path); });
+    el.ghActionsRefresh.addEventListener('click', ghLoadActions);
+    el.ghRefreshRepos.addEventListener('click', loadReposForSettings);
+    el.ghRepoSelect.addEventListener('change', function () {
+      state.settings.gh.repo = el.ghRepoSelect.value;
+      saveSettings();
+      state.gh.files = null; state.gh.workflows = null; state.gh.runs = null; state.gh.path = '';
+      el.setGhRepo.value = state.settings.gh.repo;
+      renderGithubSheet();
+      if (state.settings.gh.repo && state.settings.gh.pat) {
+        if (state.gh.tab === 'files') ghLoadFiles('');
+        else ghLoadActions();
+      }
+    });
+    el.ghCrumb.addEventListener('click', function () {
+      var p = state.gh.path || '';
+      var parent = p.indexOf('/') === -1 ? '' : p.slice(0, p.lastIndexOf('/'));
+      if (p) ghLoadFiles(parent);
+    });
+    el.ghFileList.addEventListener('click', function (ev) {
+      var b = ev.target.closest('[data-ghfile]');
+      if (!b) return;
+      var path = b.getAttribute('data-ghfile');
+      if (b.getAttribute('data-ghtype') === 'dir') ghLoadFiles(path);
+      else openFileModal(path);
+    });
+    el.ghRunList.addEventListener('click', function (ev) {
+      var b = ev.target.closest('[data-run-id]');
+      if (b) openRunLogs(b.getAttribute('data-run-id'));
+    });
+
+    // ── 파일 모달
+    el.btnFileEdit.addEventListener('click', function () {
+      if (!state.gh.currentFile) return;
+      toggleFileEdit(!state.gh.editing);
+    });
+    el.btnFileCommit.addEventListener('click', commitManualFile);
+
+    // ── 히스토리 드로어
+    el.btnDrawerNew.addEventListener('click', function () {
+      if (state.busy) stopGeneration();
+      newSession(true);
+      closeOverlay('historyOverlay');
+      renderAll();
+    });
+    el.historyList.addEventListener('click', function (ev) {
+      var del = ev.target.closest('[data-del]');
+      if (del) { deleteSession(del.getAttribute('data-del')); return; }
+      var sw = ev.target.closest('[data-switch]');
+      if (sw) switchSession(sw.getAttribute('data-switch'));
+    });
+
+    // 키보드: Esc로 가장 위 오버레이 닫기
+    document.addEventListener('keydown', function (ev) {
+      if (ev.key !== 'Escape') return;
+      var open = $$('.overlay:not([hidden])');
+      if (open.length) closeOverlay(open[open.length - 1].id);
+    });
+
+    window.addEventListener('beforeunload', function () { saveSessions(); saveSettings(); });
+  }
+
+  /* ────────────────────────────── 시작 ────────────────────────────── */
+  function init() {
+    cacheEls();
+    loadSessions();
+    renderAll();
+    bindEvents();
+    autoGrow();
+    initSW();
+    showUpdatedToast();
+    // 테스트/디버그용 읽기 전용 핸들 (키 값은 노출하지 않음)
+    window.CS_APP = {
+      version: CS.APP_VERSION,
+      getState: function () {
+        return { preset: state.settings.preset, model: modelNow(), baseUrl: baseUrlNow(), busy: state.busy, activeId: state.activeId,
+          veniceNoSystemPrompt: state.settings.veniceNoSystemPrompt !== false,
+      veniceMaxTokens: state.settings.veniceMaxTokens,
+      ghRepo: state.settings.gh.repo, confirmWrite: state.settings.gh.confirmWrite, sessionCount: state.sessions.length };
+      }
+    };
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
