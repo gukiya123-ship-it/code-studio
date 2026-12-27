@@ -28,7 +28,7 @@ GH_LOG = []
 def cors_headers(h):
     h.send_header('Access-Control-Allow-Origin', '*')
     h.send_header('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-GitHub-Api-Version, Accept')
-    h.send_header('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS')
+    h.send_header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
     h.send_header('Access-Control-Max-Age', '600')
 
 
@@ -123,6 +123,24 @@ class LlmHandler(BaseHandler):
         except Exception:
             self._json(400, {'error': {'message': 'bad json'}})
             return
+        messages = req.get('messages') or []
+        last_user = ''
+        last_user_idx = -1
+        last_user_images = 0
+        last_image_prefix = ''
+        for idx in range(len(messages) - 1, -1, -1):
+            if messages[idx].get('role') == 'user':
+                raw = messages[idx].get('content')
+                if isinstance(raw, list):
+                    texts = [p.get('text', '') for p in raw if isinstance(p, dict) and p.get('type') == 'text']
+                    imgs = [p.get('image_url', {}).get('url', '') for p in raw if isinstance(p, dict) and p.get('type') == 'image_url']
+                    last_user = ' '.join(texts)
+                    last_user_images = len(imgs)
+                    last_image_prefix = imgs[0][:32] if imgs else ''
+                else:
+                    last_user = raw or ''
+                last_user_idx = idx
+                break
         with LOCK:
             LLM_LOG.append({
                 'path': path,
@@ -133,32 +151,29 @@ class LlmHandler(BaseHandler):
                 'tool_choice': req.get('tool_choice'),
                 'max_tokens': req.get('max_tokens'),
                 'venice_parameters': req.get('venice_parameters'),
-                'message_count': len(req.get('messages') or []),
-                'system': (req.get('messages') or [{}])[0].get('content', '')[:80],
+                'message_count': len(messages),
+                'last_user_images': last_user_images,
+                'last_image_prefix': last_image_prefix,
+                'system': (messages[0].get('content', '') if messages and isinstance(messages[0].get('content'), str) else '')[:2000],
+                'system_tail': (messages[0].get('content', '') if messages and isinstance(messages[0].get('content'), str) else '')[-500:],
                 'messages': [{'role': m.get('role'), 'content': (m.get('content') or '')[:200] if isinstance(m.get('content'), str) else '',
-                              'tool_calls': [c.get('function', {}).get('name') for c in (m.get('tool_calls') or [])]} for m in (req.get('messages') or [])],
+                              'tool_calls': [c.get('function', {}).get('name') for c in (m.get('tool_calls') or [])]} for m in messages],
             })
-        messages = req.get('messages') or []
-        last_user = ''
-        last_user_idx = -1
-        for idx in range(len(messages) - 1, -1, -1):
-            if messages[idx].get('role') == 'user':
-                last_user = messages[idx].get('content') or ''
-                last_user_idx = idx
-                break
         # 이번 사용자 턴에서 오간 도구 결과만 센다 (이전 턴의 tool 메시지는 제외)
         tool_msgs = [m for m in messages[last_user_idx + 1:] if m.get('role') == 'tool']
         tool_count = len(tool_msgs)
         last_tool = tool_msgs[-1].get('content', '') if tool_msgs else ''
+        usage_chunk = {'choices': [], 'usage': {'prompt_tokens': 120, 'completion_tokens': 40, 'total_tokens': 160}}
 
         want_stream = bool(req.get('stream'))
         if not want_stream:
             # 비스트리밍(JSON) 경로도 지원
-            text, calls = self._scenario(last_user, tool_count, last_tool)
+            text, calls = self._scenario(last_user, tool_count, last_tool, last_user_images)
             msg = {'role': 'assistant', 'content': text or ''}
             if calls:
                 msg['tool_calls'] = calls
-            self._json(200, {'id': 'mock', 'object': 'chat.completion', 'choices': [{'index': 0, 'message': msg, 'finish_reason': 'tool_calls' if calls else 'stop'}]})
+            self._json(200, {'id': 'mock', 'object': 'chat.completion', 'usage': {'prompt_tokens': 120, 'completion_tokens': 40, 'total_tokens': 160},
+                             'choices': [{'index': 0, 'message': msg, 'finish_reason': 'tool_calls' if calls else 'stop'}]})
             return
 
         # SSE 스트리밍
@@ -181,12 +196,13 @@ class LlmHandler(BaseHandler):
                     w(sse_event({'choices': [{'index': 0, 'delta': {'content': '느린 응답 조각 %d ' % i}}]}))
                     time.sleep(0.12)
                 w(sse_event({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]}))
+                w(sse_event(usage_chunk))
                 w('data: [DONE]\n\n')
                 self.wfile.write(b'0\r\n\r\n')
                 self.wfile.flush()
                 return
 
-            text, calls = self._scenario(last_user, tool_count, last_tool)
+            text, calls = self._scenario(last_user, tool_count, last_tool, last_user_images)
             if calls:
                 for i, c in enumerate(calls):
                     # 이름/ID 먼저, 인자(arguments)는 두 조각으로 나눠 보내 누적 파싱을 검증한다
@@ -199,6 +215,7 @@ class LlmHandler(BaseHandler):
                     w(sse_event({'choices': [{'index': 0, 'delta': {'tool_calls': [
                         {'index': i, 'function': {'arguments': args[mid:]}}]}}]}))
                 w(sse_event({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'tool_calls'}]}))
+                w(sse_event(usage_chunk))
                 w('data: [DONE]\n\n')
             else:
                 # 단어 단위로 조금씩
@@ -207,6 +224,7 @@ class LlmHandler(BaseHandler):
                     w(sse_event({'choices': [{'index': 0, 'delta': {'content': p}}]}))
                     time.sleep(0.015)
                 w(sse_event({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]}))
+                w(sse_event(usage_chunk))
                 w('data: [DONE]\n\n')
             self.wfile.write(b'0\r\n\r\n')
             self.wfile.flush()
@@ -214,7 +232,18 @@ class LlmHandler(BaseHandler):
             # 클라이언트가 중단(중간 중단 버튼)한 경우
             return
 
-    def _scenario(self, last_user, tool_count, last_tool):
+    def _scenario(self, last_user, tool_count, last_tool, last_user_images=0):
+        if 'AGENT: autofix' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_af_logs1', 'type': 'function', 'function': {'name': 'gh_get_run_logs', 'arguments': '{}'}}]
+            if tool_count == 1:
+                return '', [{'id': 'call_af_write', 'type': 'function', 'function': {'name': 'gh_write_file', 'arguments': json.dumps({
+                    'path': 'src/app.js', 'content': 'console.log("fixed by autofix");\n', 'message': 'fix: autofix build failure'})}}]
+            if tool_count == 2:
+                return '', [{'id': 'call_af_logs2', 'type': 'function', 'function': {'name': 'gh_get_run_logs', 'arguments': '{}'}}]
+            return '실패 로그(AssertionError: expected 2 but got 3)를 확인하고 src/app.js를 고쳐 커밋했어요. 새 빌드를 기다려 주세요.', []
+        if last_user_images > 0 and tool_count == 0:
+            return ('첨부한 이미지 %d장을 확인했어요. 화면에서 말씀하신 부분을 기준으로 고치는 방법을 안내할게요.' % last_user_images), []
         if 'AGENT: fix readme' in last_user:
             if tool_count == 0:
                 return '', [{'id': 'call_ls_1', 'type': 'function', 'function': {'name': 'gh_list_files', 'arguments': json.dumps({'path': ''})}}]
@@ -320,6 +349,19 @@ ARTIFACTS_META = {
     8990: [{'id': 4990, 'name': 'site-build', 'size_in_bytes': 45678, 'expired': False, 'created_at': '2026-12-25T08:01:00Z'}],
 }
 ZIP_BYTES = b'PK\x03\x04' + b'\x00' * 26 + b'code-studio-e2e-apk-zip'
+
+# ── 커밋 기록 · 롤백(되돌리기) · 자동 오류 수정 재빌드 목 ──
+HEAD_SHA = 'a' * 40
+TARGET_SHA = '2' * 40
+OLDER_SHA = '1' * 40
+TREE_MAP = {HEAD_SHA: 'tree-head-0001', TARGET_SHA: 'tree-target-0002', OLDER_SHA: 'tree-initial-0003'}
+COMMIT_LIST = [
+    {'sha': HEAD_SHA, 'message': 'docs: update README', 'author': 'Daisy Bot', 'date': '2026-12-27T08:00:00Z'},
+    {'sha': TARGET_SHA, 'message': 'feat: add src/app.js', 'author': 'Daisy Bot', 'date': '2026-12-26T08:00:00Z'},
+    {'sha': OLDER_SHA, 'message': 'initial commit', 'author': 'Daisy Bot', 'date': '2026-12-25T08:00:00Z'},
+]
+RESTORE_SNAPSHOT = {'README.md': '# Demo\n\nRestored old README\n', 'src/app.js': 'console.log("old");\n'}
+NEW_RUN = {}  # 자동 오류 수정 커밋(fix:/autofix 메시지) 뒤 생기는 새 Actions 실행
 REPOS = [
     {'full_name': 'gukiya123-ship-it/demo', 'private': False, 'default_branch': 'main',
      'description': 'Demo repo for Code Studio E2E', 'html_url': 'https://github.com/gukiya123-ship-it/demo',
@@ -334,6 +376,15 @@ class GhHandler(BaseHandler):
     def _log(self, method, path, extra=None):
         with LOCK:
             GH_LOG.append({'method': method, 'path': path, 'auth': self.headers.get('Authorization', ''), **(extra or {})})
+
+    def _new_run_obj(self):
+        polled = NEW_RUN.get('polls', 0) >= 2
+        return {'id': 9002, 'name': 'CI', 'display_title': NEW_RUN.get('message', 'fix'),
+                'status': 'completed' if polled else 'in_progress',
+                'conclusion': 'success' if polled else None,
+                'head_branch': 'main', 'head_sha': NEW_RUN.get('commit', '')[:7],
+                'run_number': 13, 'event': 'push', 'created_at': NEW_RUN.get('created_at', '2026-12-27T08:05:00Z'),
+                'updated_at': '2026-12-27T08:06:00Z', 'html_url': 'https://github.com/gukiya123-ship-it/demo/actions/runs/9002'}
 
     def do_GET(self):
         u = urlparse(self.path)
@@ -375,6 +426,23 @@ class GhHandler(BaseHandler):
                 return
             self._json(404, {'message': 'Not Found'})
             return
+        m = re.match(r'^/repos/([^/]+/[^/]+)/commits$', path)
+        if m:
+            q = parse_qs(u.query)
+            per = int((q.get('per_page') or ['15'])[0])
+            data = [{'sha': c['sha'], 'commit': {'message': c['message'], 'author': {'name': c['author'], 'date': c['date']}},
+                     'html_url': 'https://github.com/%s/commit/%s' % (m.group(1), c['sha'])} for c in COMMIT_LIST[:per]]
+            self._json(200, data)
+            return
+        m = re.match(r'^/repos/([^/]+/[^/]+)/git/ref/heads/(.+)$', path)
+        if m:
+            self._json(200, {'ref': 'refs/heads/' + unquote(m.group(2)), 'object': {'sha': HEAD_SHA, 'type': 'commit'}})
+            return
+        m = re.match(r'^/repos/([^/]+/[^/]+)/git/commits/([0-9a-fA-F]+)$', path)
+        if m:
+            sha = m.group(2)
+            self._json(200, {'sha': sha, 'tree': {'sha': TREE_MAP.get(sha, 'tree-' + sha[:8])}, 'message': 'mock commit'})
+            return
         m = re.match(r'^/repos/([^/]+/[^/]+)/actions/workflows$', path)
         if m:
             self._json(200, {'total_count': 2, 'workflows': [
@@ -386,11 +454,18 @@ class GhHandler(BaseHandler):
         if m:
             q = parse_qs(u.query)
             per = int((q.get('per_page') or ['10'])[0])
-            self._json(200, {'total_count': len(RUNS), 'workflow_runs': RUNS[:per]})
+            runs = list(RUNS)
+            if NEW_RUN:
+                NEW_RUN['polls'] = NEW_RUN.get('polls', 0) + 1
+                runs.insert(0, self._new_run_obj())
+            self._json(200, {'total_count': len(runs), 'workflow_runs': runs[:per]})
             return
         m = re.match(r'^/repos/([^/]+/[^/]+)/actions/runs/(\d+)$', path)
         if m:
             rid = int(m.group(2))
+            if rid == 9002 and NEW_RUN:
+                self._json(200, self._new_run_obj())
+                return
             for r in RUNS:
                 if r['id'] == rid:
                     self._json(200, r)
@@ -415,6 +490,13 @@ class GhHandler(BaseHandler):
         m = re.match(r'^/repos/([^/]+/[^/]+)/actions/runs/(\d+)/jobs$', path)
         if m:
             rid = int(m.group(2))
+            if rid == 9002 and NEW_RUN:
+                jobs = [{'id': 7002, 'run_id': 9002, 'name': 'build', 'status': 'completed', 'conclusion': 'success',
+                         'html_url': 'https://github.com/gukiya123-ship-it/demo/actions/runs/9002/job/7002',
+                         'steps': [{'number': 1, 'name': 'Checkout', 'status': 'completed', 'conclusion': 'success'},
+                                   {'number': 2, 'name': 'Run tests', 'status': 'completed', 'conclusion': 'success'}]}]
+                self._json(200, {'total_count': 1, 'jobs': jobs})
+                return
             self._json(200, {'total_count': len(JOBS.get(rid, [])), 'jobs': JOBS.get(rid, [])})
             return
         m = re.match(r'^/repos/([^/]+/[^/]+)/actions/jobs/(\d+)/logs$', path)
@@ -463,10 +545,59 @@ class GhHandler(BaseHandler):
         SHAS[p] = new_sha
         commit = ''.join(random.choice('0123456789abcdef') for _ in range(40))
         COMMITS.append({'path': p, 'repo': repo, 'message': body['message'], 'branch': body.get('branch'), 'commit': commit, 'content': content})
+        msg_l = str(body['message']).lower()
+        if 'autofix' in msg_l or msg_l.startswith('fix:'):
+            NEW_RUN.clear()
+            NEW_RUN.update({'polls': 0, 'commit': commit, 'message': body['message'], 'created_at': '2026-12-27T08:05:00Z'})
         self._json(200 if exists else 201, {
             'content': {'name': os.path.basename(p), 'path': p, 'sha': new_sha, 'type': 'file'},
             'commit': {'sha': commit, 'html_url': 'https://github.com/%s/commit/%s' % (repo, commit)},
         })
+
+    def do_POST(self):
+        global HEAD_SHA
+        u = urlparse(self.path)
+        path = u.path
+        raw = self._body()
+        try:
+            body = json.loads(raw.decode('utf-8'))
+        except Exception:
+            self._json(400, {'message': 'bad json'})
+            return
+        m = re.match(r'^/repos/([^/]+/[^/]+)/git/commits$', path)
+        if not m:
+            self._json(404, {'message': 'Not Found'})
+            return
+        self._log('POST', path, {'tree': body.get('tree'), 'parents': body.get('parents'), 'message': body.get('message')})
+        if not body.get('tree') or not body.get('parents'):
+            self._json(422, {'message': 'tree and parents are required'})
+            return
+        import hashlib
+        new_sha = hashlib.md5((str(body.get('tree')) + str(body.get('parents')) + str(time.time())).encode()).hexdigest() + '00000000'
+        TREE_MAP[new_sha] = body['tree']
+        HEAD_SHA = new_sha
+        if body['tree'] == TREE_MAP.get(TARGET_SHA):
+            FILES.clear()
+            FILES.update(RESTORE_SNAPSHOT)
+            SHAS['README.md'] = 'sha-restored-readme'
+            SHAS['src/app.js'] = 'sha-restored-app'
+        self._json(201, {'sha': new_sha, 'tree': {'sha': body['tree']}, 'message': body.get('message', ''), 'parents': body.get('parents', [])})
+
+    def do_PATCH(self):
+        u = urlparse(self.path)
+        path = u.path
+        raw = self._body()
+        try:
+            body = json.loads(raw.decode('utf-8'))
+        except Exception:
+            self._json(400, {'message': 'bad json'})
+            return
+        m = re.match(r'^/repos/([^/]+/[^/]+)/git/refs/heads/(.+)$', path)
+        if not m:
+            self._json(404, {'message': 'Not Found'})
+            return
+        self._log('PATCH', path, {'sha': body.get('sha'), 'force': body.get('force')})
+        self._json(200, {'ref': 'refs/heads/' + unquote(m.group(2)), 'object': {'sha': body.get('sha'), 'type': 'commit'}})
 
 
 def serve(handler, port, name):

@@ -3,13 +3,31 @@
 (function (global) {
   'use strict';
 
-  var APP_VERSION = '1.0.0';
+  var APP_VERSION = '1.1.0';
   var APP_NAME = 'Code Studio';
 
   var STORAGE_KEYS = {
     settings: 'codeStudio.settings.v1',
     sessions: 'codeStudio.sessions.v1',
-    updatedTo: 'codeStudio.updatedTo.v1'
+    updatedTo: 'codeStudio.updatedTo.v1',
+    usage: 'codeStudio.usage.v1',
+    projects: 'codeStudio.projects.v1'
+  };
+
+  /* Venice 'Auto' 전환: 일반/간단한 수정·읽기는 fast, 실패 재시도·복잡한 작업은 strong으로 승격 */
+  var MAX_AUTOFIX = 3;
+  var MAX_IMAGES = 4;
+  var IMAGE_MAX_SIDE = 1280;
+
+  /* 추정 단가 (USD / 1M tokens). Venice 대시보드 청구액은 여기서 조금 다를 수 있는 추정치다. */
+  var PRICING = {
+    'deepseek-v4-1-flash-1214-unrestricted': { in: 0.25, out: 1.00 },
+    'obliteratus-kimi-k3-1-pro': { in: 0.60, out: 2.40 },
+    'glm-5-3-flash-uncensored': { in: 0.20, out: 0.80 },
+    'abliteration-abliterated-model-large-v2': { in: 0.40, out: 1.60 },
+    'gpt-6.3-astra': { in: 1.00, out: 4.00 },
+    'gpt-6.2-sol': { in: 0.50, out: 2.00 },
+    _default: { in: 0.50, out: 2.00 }
   };
 
   /* 프리셋 순서 = 설정 화면의 칩 순서. 첫 모델이 그 프리셋의 기본 모델이다. */
@@ -22,6 +40,7 @@
       baseUrl: 'https://api.venice.ai/api/v1',
       keyHint: 'Venice API 키 (vapi…)',
       desc: '오픈웨이트·무검열 모델 (비전·툴콜)',
+      auto: { fast: 'deepseek-v4-1-flash-1214-unrestricted', strong: 'obliteratus-kimi-k3-1-pro' },
       models: [
         'deepseek-v4-1-flash-1214-unrestricted',
         'obliteratus-kimi-k3-1-pro',
@@ -78,5 +97,9 @@
   global.CS.PRESET_ORDER = PRESET_ORDER;
   global.CS.PRESETS = PRESETS;
   global.CS.MAX_ROUNDS = MAX_ROUNDS;
+  global.CS.MAX_AUTOFIX = MAX_AUTOFIX;
+  global.CS.MAX_IMAGES = MAX_IMAGES;
+  global.CS.IMAGE_MAX_SIDE = IMAGE_MAX_SIDE;
+  global.CS.PRICING = PRICING;
   global.CS.DEFAULT_SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT;
 })(window);

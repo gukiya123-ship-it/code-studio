@@ -31,6 +31,8 @@
       models: {},
       veniceNoSystemPrompt: true,
       veniceMaxTokens: 16384,
+      dailyLimitUsd: 0.5,
+      autoFix: true,
       systemPrompt: CS.DEFAULT_SYSTEM_PROMPT,
       gh: {
         pat: '',
@@ -58,6 +60,8 @@
     }
     if (typeof s.veniceNoSystemPrompt === 'boolean') out.veniceNoSystemPrompt = s.veniceNoSystemPrompt;
     if (typeof s.veniceMaxTokens === 'number' && isFinite(s.veniceMaxTokens)) out.veniceMaxTokens = s.veniceMaxTokens;
+    if (typeof s.dailyLimitUsd === 'number' && isFinite(s.dailyLimitUsd) && s.dailyLimitUsd >= 0) out.dailyLimitUsd = s.dailyLimitUsd;
+    if (typeof s.autoFix === 'boolean') out.autoFix = s.autoFix;
     if (s.models && typeof s.models === 'object') {
       CS.PRESET_ORDER.forEach(function (k) { if (typeof s.models[k] === 'string') out.models[k] = s.models[k]; });
     }
@@ -73,6 +77,79 @@
     return out;
   }
 
+  function todayKey() {
+    var d = new Date();
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  }
+  function loadUsage() {
+    var u = loadJSON(CS.STORAGE_KEYS.usage, null) || {};
+    var today = todayKey();
+    var same = u.day === today;
+    return { day: today, todayUsd: same ? (Number(u.todayUsd) || 0) : 0, totalUsd: Number(u.totalUsd) || 0, calls: Number(u.calls) || 0, warnedDay: u.warnedDay || '' };
+  }
+  function saveUsage() { saveJSON(CS.STORAGE_KEYS.usage, state.usage); }
+  function loadProjects() {
+    var p = loadJSON(CS.STORAGE_KEYS.projects, null);
+    return (p && typeof p === 'object' && !Array.isArray(p)) ? p : {};
+  }
+  function saveProjects() { saveJSON(CS.STORAGE_KEYS.projects, state.projects); }
+  function projectNotes(repo) {
+    var p = state.projects[repo];
+    return (p && typeof p.notes === 'string') ? p.notes : '';
+  }
+  function setProjectNotes(repo, notes) {
+    if (!repo) return;
+    if (!state.projects[repo]) state.projects[repo] = { notes: '', updatedAt: 0 };
+    state.projects[repo].notes = notes;
+    state.projects[repo].updatedAt = Date.now();
+    saveProjects();
+  }
+
+  function fmtUsd(v) {
+    v = Number(v) || 0;
+    if (v === 0) return '$0.0000';
+    if (v >= 1) return '$' + v.toFixed(2);
+    if (v >= 0.01) return '$' + v.toFixed(4);
+    return '$' + v.toFixed(5);
+  }
+  function priceFor(model) {
+    return CS.PRICING[model] || CS.PRICING._default;
+  }
+  function estimateCost(model, inTok, outTok) {
+    var p = priceFor(model);
+    return (inTok / 1e6) * p.in + (outTok / 1e6) * p.out;
+  }
+  function sessionCost(session) {
+    if (!session) return 0;
+    var sum = 0;
+    (session.messages || []).forEach(function (m) { if (m.usage && m.usage.usd) sum += m.usage.usd; });
+    return sum;
+  }
+  /* 사용량 기록. 한도 도달/80% 경고를 함께 판단한다. */
+  function recordUsage(model, inTok, outTok) {
+    var usd = estimateCost(model, inTok, outTok);
+    var u = state.usage;
+    var today = todayKey();
+    if (u.day !== today) { u.day = today; u.todayUsd = 0; }
+    u.todayUsd += usd;
+    u.totalUsd += usd;
+    u.calls += 1;
+    saveUsage();
+    var limit = Number(state.settings.dailyLimitUsd) || 0;
+    var result = { usd: usd, limitReached: false };
+    if (limit > 0) {
+      if (u.todayUsd >= limit) {
+        result.limitReached = true;
+      } else if (u.todayUsd >= limit * 0.8 && u.warnedDay !== today) {
+        u.warnedDay = today;
+        saveUsage();
+        toast('오늘 예상 비용이 한도의 80%를 넘었어요 (' + fmtUsd(u.todayUsd) + ' / ' + fmtUsd(limit) + ')');
+      }
+    }
+    updateCostFoot();
+    return result;
+  }
+
   var state = {
     settings: loadSettings(),
     sessions: [],
@@ -83,7 +160,12 @@
     turnRound: 0,
     reg: null,
     swWaiting: null,
-    gh: { tab: 'files', path: '', files: null, workflows: null, runs: null, loading: false, error: '', currentFile: null, editing: false }
+    attachments: [],
+    autofix: { active: false, abort: false, cycle: 0, max: CS.MAX_AUTOFIX, runId: 0 },
+    usage: loadUsage(),
+    projects: loadProjects(),
+    histFilter: 'all',
+    gh: { tab: 'files', path: '', files: null, workflows: null, runs: null, loading: false, filesLoading: false, actionsLoading: false, error: '', currentFile: null, editing: false, commits: null }
   };
 
   function saveSettings() {
@@ -101,7 +183,7 @@
   function currentSession() { return findSession(state.activeId); }
 
   function newSession(persist) {
-    var s = { id: uid(), title: '새 대화', createdAt: Date.now(), updatedAt: Date.now(), messages: [], pending: null };
+    var s = { id: uid(), title: '새 대화', createdAt: Date.now(), updatedAt: Date.now(), messages: [], pending: null, repo: state.settings.gh.repo || '' };
     state.sessions.unshift(s);
     state.activeId = s.id;
     state.turnRound = 0;
@@ -119,6 +201,25 @@
         }
       });
     });
+    // 첨부 사진(data URL)까지 합쳐 3.5MB를 넘으면 오래된 세션/메시지의 사진부터 [사진 생략]으로 바꿔 저장한다
+    var LIMIT = 3500000;
+    var total = 0;
+    try { total = JSON.stringify(state.sessions).length; } catch (e) { total = 0; }
+    if (total <= LIMIT) return;
+    var ordered = state.sessions.slice().sort(function (a, b) { return (a.updatedAt || 0) - (b.updatedAt || 0); });
+    for (var i = 0; i < ordered.length && total > LIMIT; i++) {
+      var s = ordered[i];
+      if (s.id === state.activeId) continue;
+      for (var j = 0; j < s.messages.length && total > LIMIT; j++) {
+        var m = s.messages[j];
+        if (m.images && m.images.length) {
+          total -= JSON.stringify(m.images).length - 20;
+          m.imagesCount = m.images.length;
+          m.images = [];
+          m.imagesDropped = true;
+        }
+      }
+    }
   }
 
   function saveSessions() {
@@ -153,6 +254,35 @@
     if (stored) return stored;
     return (CS.PRESETS[p].models[0] || '');
   }
+  function isAutoModel() {
+    return state.settings.preset === 'venice' && modelNow() === 'auto';
+  }
+  function modelLabelText() {
+    var m = modelNow();
+    if (isAutoModel()) return 'Auto · deepseek ↔ obliteratus';
+    return m || '모델 없음';
+  }
+  /* 실제 요청에 보낼 모델 ID. Venice Auto일 때는 이번 턴의 성격으로 deepseek / obliteratus를 고른다. */
+  function resolveModelForTurn(session) {
+    var preset = state.settings.preset;
+    var chosen = modelNow();
+    if (preset !== 'venice' || chosen !== 'auto') return chosen;
+    var auto = CS.PRESETS.venice.auto;
+    var strong = false;
+    if (state.autofix && state.autofix.active) strong = true;
+    if (state.turnRound >= 3) strong = true; // 도구를 여러 라운드 쓰는 복잡한 작업
+    var text = '';
+    var lastUserIdx = -1;
+    for (var i = session.messages.length - 1; i >= 0; i--) {
+      if (session.messages[i].role === 'user') { text = session.messages[i].content || ''; lastUserIdx = i; break; }
+    }
+    if (/다시\s*(시도|해|돌려)|재시도|실패|에러|오류|버그|고쳐|해결|fix|error|fail|debug|리팩터|refactor|설계|아키텍처|architecture|여러\s*파일|멀티|전체\s*(구조|설계|수정)|다시\s*만들|rewrite|migrate|마이그레이션|design/i.test(text)) strong = true;
+    for (var k = lastUserIdx + 1; k >= 0 && k < session.messages.length; k++) {
+      var m = session.messages[k];
+      if (m.role === 'tool' && m.meta && !m.meta.ok) { strong = true; break; }
+    }
+    return strong ? auto.strong : auto.fast;
+  }
   function ghCfg() {
     return { pat: state.settings.gh.pat, apiBase: state.settings.gh.apiBase, repo: state.settings.gh.repo };
   }
@@ -160,15 +290,18 @@
   /* ────────────────────────────── DOM 참조 ────────────────────────────── */
   var el = {};
   function cacheEls() {
-    ['chatScroll', 'welcome', 'messages', 'statusLine', 'input', 'btnSend', 'btnHistory', 'btnModel', 'btnGithub', 'btnNew', 'btnSettings',
+    ['chatScroll', 'welcome', 'messages', 'statusLine', 'input', 'btnSend', 'btnAttach', 'imageInput', 'attachRow', 'btnHistory', 'btnModel', 'btnGithub', 'btnNew', 'btnSettings',
       'presetLabel', 'modelLabel', 'composerFoot', 'toast',
       'settingsOverlay', 'presetChips', 'presetDesc', 'setBaseUrl', 'btnResetBaseUrl', 'setApiKey', 'modelChips', 'setModel',
       'veniceOpts', 'setVeniceNoSys', 'setVeniceMaxTokens',
-      'setGhPat', 'setGhRepo', 'btnLoadRepos', 'repoLoadHint', 'setGhBranch', 'setConfirmWrite', 'setGhApiBase',
+      'setGhPat', 'setGhRepo', 'btnLoadRepos', 'repoLoadHint', 'setGhBranch', 'setConfirmWrite', 'setAutoFix', 'setGhApiBase',
+      'costToday', 'costTotal', 'costSession', 'setDailyLimit',
+      'projRepoLabel', 'projectNotes',
       'setSystemPrompt', 'btnResetPrompt', 'btnClearAll', 'clearHint', 'aboutVersion', 'btnCheckUpdate', 'updateStatus', 'saveHint',
       'githubOverlay', 'ghRepoSelect', 'ghRefreshRepos', 'ghSheetStatus', 'ghTabFiles', 'ghTabActions', 'ghFilesPanel', 'ghActionsPanel',
-      'ghCrumb', 'ghFilesRefresh', 'ghFileList', 'ghActionsRefresh', 'ghWorkflowList', 'ghRunList',
-      'historyOverlay', 'btnDrawerNew', 'historyList',
+      'ghCrumb', 'ghFilesRefresh', 'btnGhCommits', 'ghFileList', 'ghActionsRefresh', 'ghWorkflowList', 'ghRunList',
+      'commitsOverlay', 'commitsTitle', 'commitsHint', 'commitList', 'commitsStatus',
+      'historyOverlay', 'btnDrawerNew', 'histFilter', 'historyList',
       'fileOverlay', 'fileTitle', 'fileMeta', 'fileView', 'fileEdit', 'btnFileEdit', 'fileMsg', 'btnFileCommit', 'fileStatus',
       'logOverlay', 'logTitle', 'logSummary', 'logView', 'logArtifacts', 'ghReleasesLink',
       'updateOverlay', 'updateTitle', 'updateText', 'btnUpdateNow', 'btnUpdateLater'
@@ -535,11 +668,22 @@
   function apiMessages(session) {
     var out = [];
     var sys = String(state.settings.systemPrompt || '').trim() || CS.DEFAULT_SYSTEM_PROMPT;
+    // 저장소별 프로젝트 메모를 시스템 프롬프트에 붙인다
+    var sessRepo = (session && session.repo) || state.settings.gh.repo || '';
+    var notes = sessRepo ? projectNotes(sessRepo).trim() : '';
+    if (notes) sys += '\n\n[프로젝트 메모 · ' + sessRepo + ']\n' + notes;
     out.push({ role: 'system', content: sys });
     session.messages.forEach(function (m) {
       if (m.streaming) return;
-      if (m.role === 'user') out.push({ role: 'user', content: m.content });
-      else if (m.role === 'assistant') {
+      if (m.role === 'user') {
+        if (m.images && m.images.length) {
+          var parts = [{ type: 'text', text: m.content || '이 이미지를 보고 설명해 줘.' }];
+          m.images.forEach(function (u) { parts.push({ type: 'image_url', image_url: { url: u } }); });
+          out.push({ role: 'user', content: parts });
+        } else {
+          out.push({ role: 'user', content: m.content });
+        }
+      } else if (m.role === 'assistant') {
         var o = { role: 'assistant', content: m.content || '' };
         if (m.tool_calls && m.tool_calls.length) o.tool_calls = m.tool_calls.map(function (c) {
           return { id: c.id, type: 'function', function: { name: c.function.name, arguments: c.function.arguments || '{}' } };
@@ -572,9 +716,14 @@
 
   async function streamCompletion(session, msg) {
     var base = baseUrlNow();
-    var model = modelNow();
+    var model = resolveModelForTurn(session);
     if (!base) throw new Error('API Base URL이 비어 있어요. 설정에서 Custom 프리셋의 Base URL을 입력해 주세요.');
     if (!model) throw new Error('모델 ID가 비어 있어요. 설정에서 모델을 고르거나 입력해 주세요.');
+    // 일일 비용 상한: 이미 도달했으면 요청 자체를 막는다 (추가 과금 방지)
+    var limitBefore = Number(state.settings.dailyLimitUsd) || 0;
+    if (limitBefore > 0 && state.usage.todayUsd >= limitBefore) {
+      throw new Error('오늘 비용 상한(' + fmtUsd(limitBefore) + ' · 지금 ' + fmtUsd(state.usage.todayUsd) + ')에 도달해서 요청을 막았어요. 설정 › 비용 추정에서 일일 한도를 올리면 계속할 수 있어요.');
+    }
     var key = apiKeyNow();
     var headers = { 'Content-Type': 'application/json' };
     if (key) headers['Authorization'] = 'Bearer ' + key;
@@ -614,6 +763,7 @@
 
     var callsByIndex = {};
     var sawAny = false;
+    var usageRaw = null;
     function handleLine(line) {
       line = line.trim();
       if (!line || line.charAt(0) === ':') return;
@@ -622,6 +772,9 @@
       if (!payload || payload === '[DONE]') return;
       var json;
       try { json = JSON.parse(payload); } catch (e) { return; }
+      if (json.usage && typeof json.usage === 'object') {
+        usageRaw = { in: Number(json.usage.prompt_tokens) || 0, out: Number(json.usage.completion_tokens) || 0 };
+      }
       var choice = json.choices && json.choices[0];
       if (!choice) return;
       sawAny = true;
@@ -679,6 +832,9 @@
     }
 
     function applyNonStream(j) {
+      if (j && j.usage && typeof j.usage === 'object') {
+        usageRaw = { in: Number(j.usage.prompt_tokens) || 0, out: Number(j.usage.completion_tokens) || 0 };
+      }
       var choice = j && j.choices && j.choices[0];
       if (!choice) return;
       var m0 = choice.message || {};
@@ -700,10 +856,38 @@
         if (!c.function.arguments) c.function.arguments = '{}';
         return c;
       });
+
+    // usage 토큰 × 추정 단가 → 세션/오늘/누적 비용 기록 (usage가 없으면 글자 수로 추정)
+    var uIn = usageRaw ? usageRaw.in : Math.ceil(JSON.stringify(body.messages || []).length / 4);
+    var uOut = usageRaw ? usageRaw.out : Math.ceil(String(msg.content || '').length / 4);
+    msg.model = model;
+    msg.usage = { in: uIn, out: uOut, usd: 0, estimated: !usageRaw };
+    var rec = recordUsage(model, uIn, uOut);
+    msg.usage.usd = rec.usd;
+    if (rec.limitReached) msg.usage.limitReached = true;
+
     return { aborted: false, tool_calls: calls };
   }
 
   /* ────────────────────────────── 에이전트 루프 ────────────────────────────── */
+  var agentIdleWaiters = [];
+  function notifyAgentIdle() {
+    var ws = agentIdleWaiters.splice(0);
+    ws.forEach(function (fn) { try { fn(); } catch (e) {} });
+  }
+  function waitAgentIdle() {
+    return new Promise(function (resolve) { agentIdleWaiters.push(resolve); });
+  }
+  function pushNote(text, isError) {
+    var session = currentSession();
+    if (!session) return;
+    session.messages.push({ role: 'note', error: !!isError, content: text, mid: uid(), ts: Date.now() });
+    session.updatedAt = Date.now();
+    saveSessions();
+    renderMessages();
+    scrollToBottomIfNeeded(true);
+  }
+
   function startBusy() {
     state.busy = true;
     state.abortCtrl = new AbortController();
@@ -718,8 +902,15 @@
     renderComposer();
     renderMessages();
     scrollToBottomIfNeeded();
+    notifyAgentIdle();
   }
   function stopGeneration() {
+    if (state.autofix && state.autofix.active) {
+      state.autofix.abort = true;
+      if (state.abortCtrl) state.abortCtrl.abort();
+      notifyAgentIdle();
+      return;
+    }
     if (!state.busy) return;
     if (state.abortCtrl) state.abortCtrl.abort();
   }
@@ -772,6 +963,19 @@
       renderMessages();
       scrollToBottomIfNeeded();
 
+      // 오늘 비용 상한에 도달했으면 도구 루프를 더 굴리지 않고 멈춘다
+      if (msg.usage && msg.usage.limitReached) {
+        session.messages.push({
+          role: 'note', content: '오늘 비용 상한(' + fmtUsd(Number(state.settings.dailyLimitUsd) || 0) + ' · 지금 ' + fmtUsd(state.usage.todayUsd) + ')에 도달해 여기서 멈췄어요. 한도를 올리면 계속할 수 있어요.',
+          mid: uid(), ts: Date.now()
+        });
+        session.updatedAt = Date.now();
+        saveSessions();
+        renderMessages();
+        scrollToBottomIfNeeded();
+        return;
+      }
+
       if (!msg.tool_calls || !msg.tool_calls.length) return;
 
       // 쓰기 전 확인 옵션: gh_write_file 호출이 있으면 승인 대기
@@ -806,18 +1010,15 @@
     renderMessages();
   }
 
-  async function sendMessage(raw) {
-    var text = String(raw == null ? '' : raw).trim();
-    if (!text || state.busy) return;
-    var session = currentSession();
-    if (!session) session = newSession();
-    if (session.pending) { toast('커밋 승인 또는 취소를 먼저 눌러 주세요'); return; }
-    session.messages.push({ role: 'user', content: text, mid: uid(), ts: Date.now() });
-    if (session.title === '새 대화') session.title = text.replace(/\s+/g, ' ').slice(0, 32);
+  /* 사용자 메시지를 밀어 넣고 에이전트 루프를 한 턴 돌린다 (입력창·첨부 정리는 호출한 쪽에서) */
+  async function runAgentPrompt(session, text, images) {
+    var m = { role: 'user', content: text, mid: uid(), ts: Date.now() };
+    if (images && images.length) m.images = images;
+    session.messages.push(m);
+    if (session.title === '새 대화') session.title = (text || '사진 첨부').replace(/\s+/g, ' ').slice(0, 32);
+    if (!session.repo && state.settings.gh.repo) session.repo = state.settings.gh.repo;
     session.updatedAt = Date.now();
     state.turnRound = 0;
-    el.input.value = '';
-    autoGrow();
     saveSessions();
     renderAll();
     scrollToBottom(true);
@@ -830,6 +1031,20 @@
     } finally {
       endBusy();
     }
+  }
+
+  async function sendMessage(raw) {
+    var text = String(raw == null ? '' : raw).trim();
+    var images = state.attachments.map(function (a) { return a.dataUrl; });
+    if (!text && !images.length) return;
+    if (state.busy) return;
+    var session = currentSession();
+    if (!session) session = newSession();
+    if (session.pending) { toast('커밋 승인 또는 취소를 먼저 눌러 주세요'); return; }
+    if (images.length) { state.attachments = []; renderAttachRow(); }
+    el.input.value = '';
+    autoGrow();
+    await runAgentPrompt(session, text, images.length ? images : null);
   }
 
   async function confirmWrite() {
@@ -873,6 +1088,146 @@
     } finally {
       endBusy();
     }
+  }
+
+  /* ────────────────────────────── 자동 오류 수정 루프 ────────────────────────────── */
+  async function pollForNewRun(repo, prevRunId) {
+    var maxPolls = 60; // 3초 × 60 = 최대 3분
+    for (var i = 0; i < maxPolls; i++) {
+      if (state.autofix.abort) return { aborted: true };
+      el.statusLine.textContent = '자동 오류 수정 · 새 빌드 기다리는 중 (' + (i + 1) + '/' + maxPolls + ') · 시도 ' + state.autofix.cycle + '/' + state.autofix.max;
+      el.statusLine.hidden = false;
+      var out = null;
+      try { out = await CS.github.listRuns(ghCfg(), { repo: repo, per_page: 5 }); } catch (e) { out = null; }
+      if (out && out.runs && out.runs.length) {
+        var newer = out.runs.filter(function (r) { return Number(r.id) > Number(prevRunId); })
+          .sort(function (a, b) { return Number(b.id) - Number(a.id); })[0];
+        if (newer) {
+          var stateTxt = newer.status === 'completed' ? ('완료 (' + (newer.conclusion || '?') + ')') : (newer.status || '대기');
+          el.statusLine.textContent = '자동 오류 수정 · run #' + (newer.run_number || newer.id) + ' ' + stateTxt + ' · 시도 ' + state.autofix.cycle + '/' + state.autofix.max;
+          if (newer.status === 'completed' && newer.conclusion) return { run: newer };
+        }
+      }
+      await new Promise(function (r) { setTimeout(r, 3000); });
+    }
+    return { timeout: true };
+  }
+
+  /* 실패한 Actions 실행을 로그 읽기 → 수정 커밋 → 재빌드 폴링까지 최대 3회 자동으로 돈다 */
+  async function startAutoFix(runId, label) {
+    if (state.busy || state.autofix.active) { toast('지금 작업 중이에요'); return; }
+    if (!state.settings.autoFix) { toast('설정에서 자동 오류 수정이 꺼져 있어요'); return; }
+    if (!state.settings.gh.pat || !state.settings.gh.repo) { toast('GitHub 토큰과 저장소를 먼저 설정해 주세요'); return; }
+    var session = currentSession() || newSession();
+    // 자동 수정 진행 상황(승인 카드·상태)을 채팅에서 바로 보도록 시트를 닫는다
+    closeOverlay('logOverlay');
+    closeOverlay('githubOverlay');
+    closeOverlay('commitsOverlay');
+    state.autofix = { active: true, abort: false, cycle: 0, max: CS.MAX_AUTOFIX, runId: Number(runId) || 0 };
+    renderComposer();
+    var repo = state.settings.gh.repo;
+    var prevRunId = state.autofix.runId;
+    var curLabel = label || String(prevRunId);
+    try {
+      while (state.autofix.cycle < state.autofix.max) {
+        if (state.autofix.abort) break;
+        state.autofix.cycle++;
+        var prompt = 'AGENT: autofix — GitHub Actions 실행 #' + curLabel + '이(가) 실패했어요. gh_get_run_logs로 실패 로그를 읽고 원인을 찾아서 파일을 고친 뒤 커밋해 주세요. 고친 다음 다시 빌드 결과도 확인해 주세요. (자동 오류 수정 ' + state.autofix.cycle + '/' + state.autofix.max + ')';
+        await runAgentPrompt(session, prompt, null);
+        // 커밋 확인 대기 중이거나 다른 작업이 이어지면 끝날 때까지 기다린다 (중단 버튼 누르면 빠져나옴)
+        while (state.busy || (currentSession() && currentSession().pending)) {
+          if (state.autofix.abort) break;
+          await waitAgentIdle();
+        }
+        if (state.autofix.abort) break;
+        var poll = await pollForNewRun(repo, prevRunId);
+        if (poll.aborted) break;
+        if (poll.timeout) {
+          pushNote('새 빌드가 시작되지 않아 자동 오류 수정 루프를 멈췄어요.');
+          break;
+        }
+        var run = poll.run;
+        prevRunId = run.id;
+        if (run.conclusion === 'success') {
+          pushNote('✅ 자동 수정 완료: 새 빌드 #' + (run.run_number || run.id) + ' 성공 (' + state.autofix.cycle + '회 시도)');
+          break;
+        }
+        if (state.autofix.cycle >= state.autofix.max) {
+          pushNote('자동 수정 ' + state.autofix.max + '회 시도 후에도 빌드가 실패했어요. 최근 로그를 확인해 주세요.');
+          break;
+        }
+        curLabel = String(run.run_number || run.id);
+      }
+      if (state.autofix.abort) pushNote('자동 오류 수정 루프를 중단했어요.');
+    } catch (e) {
+      pushNote('자동 오류 수정 중 오류: ' + ((e && e.message) ? e.message : String(e)), true);
+    } finally {
+      state.autofix.active = false;
+      state.autofix.abort = false;
+      el.statusLine.hidden = true;
+      saveSessions();
+      renderComposer();
+      renderMessages();
+    }
+  }
+
+  /* ────────────────────────────── 사진 첨부 (비전) ────────────────────────────── */
+  function fileToResizedDataUrl(file) {
+    return new Promise(function (resolve, reject) {
+      var url = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () {
+        try {
+          var w = img.naturalWidth, h = img.naturalHeight;
+          var maxSide = CS.IMAGE_MAX_SIDE;
+          var scale = Math.min(1, maxSide / Math.max(w, h));
+          var cw = Math.max(1, Math.round(w * scale)), ch = Math.max(1, Math.round(h * scale));
+          var canvas = document.createElement('canvas');
+          canvas.width = cw; canvas.height = ch;
+          var ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, cw, ch);
+          ctx.drawImage(img, 0, 0, cw, ch);
+          URL.revokeObjectURL(url);
+          resolve({ dataUrl: canvas.toDataURL('image/jpeg', 0.85), width: cw, height: ch });
+        } catch (e) { URL.revokeObjectURL(url); reject(e); }
+      };
+      img.onerror = function () { URL.revokeObjectURL(url); reject(new Error('이미지를 읽지 못했어요')); };
+      img.src = url;
+    });
+  }
+
+  async function addAttachmentFiles(fileList) {
+    var files = Array.prototype.slice.call(fileList || []);
+    if (!files.length) return;
+    var room = CS.MAX_IMAGES - state.attachments.length;
+    if (room <= 0) { toast('사진은 최대 ' + CS.MAX_IMAGES + '장까지 붙일 수 있어요'); return; }
+    var dropped = 0;
+    for (var i = 0; i < files.length && room > 0; i++) {
+      var f = files[i];
+      if (f.type && f.type.indexOf('image/') !== 0) continue;
+      try {
+        var r = await fileToResizedDataUrl(f);
+        state.attachments.push({ id: uid(), dataUrl: r.dataUrl, width: r.width, height: r.height, name: f.name || 'image.jpg' });
+        room--;
+      } catch (e) { dropped++; }
+    }
+    if (files.length > CS.MAX_IMAGES - state.attachments.length && state.attachments.length >= CS.MAX_IMAGES) { /* 넘침은 아래 토스트로 안내 */ }
+    if (dropped) toast(dropped + '장을 읽지 못했어요');
+    else if (state.attachments.length >= CS.MAX_IMAGES) toast('사진은 최대 ' + CS.MAX_IMAGES + '장까지 첨부돼요');
+    renderAttachRow();
+  }
+
+  function renderAttachRow() {
+    if (!el.attachRow) return;
+    var list = state.attachments;
+    el.attachRow.hidden = !list.length;
+    el.attachRow.innerHTML = list.map(function (a) {
+      return '<div class="attach-item" data-attach-id="' + esc(a.id) + '">' +
+        '<img src="' + esc(a.dataUrl) + '" alt="첨부 사진">' +
+        '<button type="button" class="attach-x" data-action="remove-attach" data-id="' + esc(a.id) + '" aria-label="첨부 삭제">✕</button>' +
+        '</div>';
+    }).join('') +
+      '<span class="attach-count">' + list.length + '/' + CS.MAX_IMAGES + ' · ' + CS.IMAGE_MAX_SIDE + 'px 리사이즈</span>';
   }
 
   /* ────────────────────────────── 렌더: 메시지 ────────────────────────────── */
@@ -965,7 +1320,14 @@
 
   function messageHtml(m) {
     if (m.role === 'user') {
-      return '<div class="msg user" data-mid="' + esc(m.mid || '') + '"><div class="bubble">' + esc(m.content).replace(/\n/g, '<br>') + '</div></div>';
+      var imgs = '';
+      if (m.images && m.images.length) {
+        imgs = '<div class="msg-images">' + m.images.map(function (u) { return '<img src="' + esc(u) + '" alt="첨부 사진">'; }).join('') + '</div>';
+      } else if (m.imagesDropped) {
+        imgs = '<div class="msg-images dropped">오래된 첨부 사진' + (m.imagesCount ? ' ' + m.imagesCount + '장' : '') + '은 저장 공간을 위해 생략됐어요</div>';
+      }
+      return '<div class="msg user" data-mid="' + esc(m.mid || '') + '"><div class="user-wrap">' + imgs +
+        (m.content ? '<div class="bubble">' + esc(m.content).replace(/\n/g, '<br>') + '</div>' : '') + '</div></div>';
     }
     if (m.role === 'assistant') {
       var html = '<div class="msg assistant" data-mid="' + esc(m.mid || '') + '"><div class="avatar" aria-hidden="true">CS</div><div class="body">';
@@ -987,6 +1349,7 @@
           });
           html += '</div>';
         }
+        if (m.model) html += '<div class="msg-model">' + esc(m.model) + (m.usage && m.usage.usd ? ' · ' + fmtUsd(m.usage.usd) : '') + '</div>';
         if (m.aborted) html += '<div class="msg-note">■ 중단됨</div>';
         if (m.error) html += '<div class="msg-error">' + esc(m.error) + '</div>';
       }
@@ -1031,15 +1394,24 @@
     if (force || near) sc.scrollTop = sc.scrollHeight;
   }
 
+  function updateCostFoot() {
+    if (!el.composerFoot) return;
+    var limit = Number(state.settings.dailyLimitUsd) || 0;
+    var sess = currentSession();
+    el.composerFoot.textContent = '오늘 ' + fmtUsd(state.usage.todayUsd) + ' · 이 대화 ' + fmtUsd(sessionCost(sess)) +
+      ' · 한도 ' + (limit > 0 ? fmtUsd(limit) : '없음') + ' · v' + CS.APP_VERSION;
+  }
+
   function renderTopbar() {
     var p = presetNow();
     el.presetLabel.textContent = p.name;
-    el.modelLabel.textContent = modelNow() || '모델 없음';
-    el.composerFoot.textContent = '키는 이 브라우저에만 저장돼요 · v' + CS.APP_VERSION;
+    el.modelLabel.textContent = modelLabelText();
+    updateCostFoot();
   }
 
   function renderComposer() {
-    if (state.busy) {
+    var stopping = state.busy || (state.autofix && state.autofix.active);
+    if (stopping) {
       el.btnSend.classList.add('stop');
       el.btnSend.setAttribute('aria-label', '중단');
       el.btnSend.setAttribute('title', '중단');
@@ -1078,10 +1450,15 @@
       el.modelChips.innerHTML = '<span class="hint">Custom 프리셋은 모델 ID를 직접 입력해요</span>';
       return;
     }
-    el.modelChips.innerHTML = p.models.map(function (m, i) {
+    var html = '';
+    if (p.auto) {
+      html += '<button type="button" class="chip model-chip auto-chip' + (cur === 'auto' ? ' on' : '') + '" data-model="auto">Auto<span class="chip-badge">자동 전환</span></button>';
+    }
+    html += p.models.map(function (m, i) {
       var badge = i === 0 ? '<span class="chip-badge">기본 1순위</span>' : (i === 1 ? '<span class="chip-badge">추천 2순위</span>' : '');
       return '<button type="button" class="chip model-chip' + (cur === m ? ' on' : '') + '" data-model="' + esc(m) + '">' + esc(m) + badge + '</button>';
     }).join('');
+    el.modelChips.innerHTML = html;
   }
   function renderRepoSelects() {
     var repos = state.settings.gh.repos || [];
@@ -1116,8 +1493,13 @@
     renderRepoSelects();
     el.setGhBranch.value = s.gh.branch || '';
     el.setConfirmWrite.checked = !!s.gh.confirmWrite;
+    el.setAutoFix.checked = s.autoFix !== false;
     el.setGhApiBase.value = s.gh.apiBase || 'https://api.github.com';
     el.setSystemPrompt.value = s.systemPrompt || CS.DEFAULT_SYSTEM_PROMPT;
+    el.costToday.textContent = fmtUsd(state.usage.todayUsd);
+    el.costTotal.textContent = fmtUsd(state.usage.totalUsd);
+    el.costSession.textContent = fmtUsd(sessionCost(currentSession()));
+    el.setDailyLimit.value = String(Number(s.dailyLimitUsd) || 0);
     el.aboutVersion.textContent = 'v' + CS.APP_VERSION;
   }
 
@@ -1162,6 +1544,12 @@
   function renderGithubSheet() {
     renderRepoSelects();
     el.ghSheetStatus.textContent = ghStatusText();
+    var repo = state.settings.gh.repo || '';
+    el.projRepoLabel.textContent = repo || '저장소를 선택하세요';
+    if (el.projectNotes) {
+      if (document.activeElement !== el.projectNotes) el.projectNotes.value = repo ? projectNotes(repo) : '';
+      el.projectNotes.disabled = !repo;
+    }
     var tab = state.gh.tab;
     el.ghTabFiles.classList.toggle('on', tab === 'files');
     el.ghTabActions.classList.toggle('on', tab === 'actions');
@@ -1174,7 +1562,7 @@
   function renderGhFiles() {
     var g = state.gh;
     el.ghCrumb.textContent = '/' + (g.path || '');
-    if (g.loading) { el.ghFileList.innerHTML = '<div class="gh-empty">불러오는 중…</div>'; return; }
+    if (g.filesLoading) { el.ghFileList.innerHTML = '<div class="gh-empty">불러오는 중…</div>'; return; }
     if (g.error) { el.ghFileList.innerHTML = '<div class="gh-empty err">' + esc(g.error) + '</div>'; return; }
     if (!g.files) {
       el.ghFileList.innerHTML = '<div class="gh-empty">' + (state.settings.gh.repo && state.settings.gh.pat ? '폴더를 불러오려면 새로고침을 누르세요.' : '저장소와 토큰을 먼저 설정해 주세요.') + '</div>';
@@ -1196,7 +1584,7 @@
       el.ghReleasesLink.href = state.settings.gh.repo ? ('https://github.com/' + state.settings.gh.repo + '/releases') : '#';
       el.ghReleasesLink.hidden = !state.settings.gh.repo;
     }
-    if (g.loading) {
+    if (g.actionsLoading) {
       el.ghWorkflowList.innerHTML = '<div class="gh-empty">불러오는 중…</div>';
       el.ghRunList.innerHTML = '';
       return;
@@ -1218,17 +1606,22 @@
     el.ghRunList.innerHTML = runs.length ? runs.map(function (r) {
       var cls = r.conclusion === 'success' ? 'ok' : (r.conclusion && r.conclusion !== 'success' && r.status === 'completed' ? 'fail' : (r.status === 'in_progress' || r.status === 'queued' ? 'run' : ''));
       var mark = r.conclusion === 'success' ? '✓' : (cls === 'fail' ? '✗' : (cls === 'run' ? '…' : '·'));
-      return '<button type="button" class="gh-row run ' + cls + '" data-run-id="' + esc(r.id) + '">' +
+      var main = '<button type="button" class="gh-row-main" data-run-id="' + esc(r.id) + '">' +
         '<span class="gh-ico">' + mark + '</span>' +
         '<span class="gh-row-name">' + esc(r.name) + ' <small>#' + esc(r.run_number || r.id) + '</small><small class="gh-run-sub">' + esc(r.head_branch || '') + ' · ' + esc(r.conclusion || r.status) + ' · ' + esc(fmtTime(r.updated_at || r.created_at)) + '</small></span>' +
         '<span class="gh-row-meta">로그</span></button>';
+      var fix = '';
+      if (cls === 'fail' && state.settings.autoFix !== false) {
+        fix = '<button type="button" class="autofix-btn" data-autofix-run="' + esc(r.id) + '" data-autofix-label="' + esc((r.run_number || r.id) + ' ' + r.name) + '">실패 로그 읽고 자동 수정</button>';
+      }
+      return '<div class="gh-row run ' + cls + '" data-run-id="' + esc(r.id) + '">' + main + fix + '</div>';
     }).join('') : '<div class="gh-empty">실행 기록이 없어요</div>';
   }
 
   async function ghLoadFiles(path) {
     if (!state.settings.gh.repo || !state.settings.gh.pat) { renderGhFiles(); return; }
     state.gh.path = path || '';
-    state.gh.loading = true; state.gh.error = ''; state.gh.files = null;
+    state.gh.filesLoading = true; state.gh.error = ''; state.gh.files = null;
     renderGithubSheet();
     try {
       var res = await CS.github.listFiles(ghCfg(), { repo: state.settings.gh.repo, path: state.gh.path, ref: state.settings.gh.branch || undefined });
@@ -1236,13 +1629,13 @@
     } catch (e) {
       state.gh.error = e.message || String(e);
     }
-    state.gh.loading = false;
+    state.gh.filesLoading = false;
     renderGithubSheet();
   }
 
   async function ghLoadActions() {
     if (!state.settings.gh.repo || !state.settings.gh.pat) { renderGhActions(); return; }
-    state.gh.loading = true; state.gh.error = '';
+    state.gh.actionsLoading = true; state.gh.error = '';
     renderGithubSheet();
     try {
       var out = await Promise.all([
@@ -1254,7 +1647,7 @@
     } catch (e) {
       state.gh.error = e.message || String(e);
     }
-    state.gh.loading = false;
+    state.gh.actionsLoading = false;
     renderGithubSheet();
   }
 
@@ -1354,7 +1747,11 @@
       }
       changeLogTitle('빌드 로그 · #' + (res.run.run_number || res.run.id) + ' · ' + res.conclusion);
       var meta = buildMeta('gh_get_run_logs', {}, res);
-      el.logSummary.innerHTML = '<div class="log-head ' + (res.success ? 'ok' : 'fail') + '">' + esc(res.summary) + '</div>';
+      var fixBtn = '';
+      if (!res.success && state.settings.autoFix !== false) {
+        fixBtn = '<button type="button" class="btn-primary autofix-btn" data-autofix-run="' + esc(res.run.id) + '" data-autofix-label="' + esc((res.run.run_number || res.run.id) + ' ' + res.run.name) + '">실패 로그 읽고 자동 수정</button>';
+      }
+      el.logSummary.innerHTML = '<div class="log-head ' + (res.success ? 'ok' : 'fail') + '">' + esc(res.summary) + '</div>' + fixBtn;
       el.logArtifacts.innerHTML = artifactsHtml(res.artifacts, res.repo);
       el.logView.textContent = meta.detailsText;
     } catch (e) {
@@ -1362,6 +1759,69 @@
     }
   }
   function changeLogTitle(t) { el.logTitle.textContent = t; }
+
+  /* ────────────────────────────── 커밋 기록 · 복원 모달 ────────────────────────────── */
+  async function openCommitsModal() {
+    if (!state.settings.gh.repo || !state.settings.gh.pat) { toast('저장소와 토큰을 먼저 설정해 주세요'); return; }
+    el.commitsTitle.textContent = '커밋 기록 · 복원';
+    el.commitsStatus.textContent = '';
+    el.commitList.innerHTML = '<div class="gh-empty">커밋 목록을 불러오는 중…</div>';
+    openOverlay('commitsOverlay');
+    try {
+      var res = await CS.github.listCommits(ghCfg(), { repo: state.settings.gh.repo, branch: state.settings.gh.branch || undefined, per_page: 15 });
+      state.gh.commits = res.commits;
+      if (!res.commits.length) { el.commitList.innerHTML = '<div class="gh-empty">커밋이 없어요</div>'; return; }
+      el.commitList.innerHTML = res.commits.map(function (c, i) {
+        var first = String(c.message || '').split('\n')[0];
+        return '<div class="commit-item" data-commit-sha="' + esc(c.sha) + '" data-commit-msg="' + esc(first) + '">' +
+          '<div class="commit-info">' +
+          '<div class="commit-msg">' + (i === 0 ? '<span class="pill">최신</span> ' : '') + esc(first || '(메시지 없음)') + '</div>' +
+          '<div class="commit-sub"><code>' + esc(String(c.sha).slice(0, 7)) + '</code> · ' + esc(c.author || '') + ' · ' + esc(fmtTime(c.date)) + '</div>' +
+          '</div>' +
+          '<button type="button" class="btn-ghost restore-btn" data-action="restore-commit" data-sha="' + esc(c.sha) + '" data-msg="' + esc(first) + '">이 시점으로 복원</button>' +
+          '<div class="restore-confirm" data-confirm-for="' + esc(c.sha) + '" hidden>' +
+          '<div class="hint">현재 파일 전체가 이 커밋(' + esc(String(c.sha).slice(0, 7)) + ') 시점으로 돌아가고, 새 복원 커밋이 생겨요. 기록은 지워지지 않아요. 실행할까요?</div>' +
+          '<div class="row end"><button type="button" class="btn-ghost" data-action="cancel-restore" data-sha="' + esc(c.sha) + '">취소</button>' +
+          '<button type="button" class="btn-primary" data-action="confirm-restore" data-sha="' + esc(c.sha) + '" data-msg="' + esc(first) + '">복원 실행</button></div></div>' +
+          '</div>';
+      }).join('');
+    } catch (e) {
+      el.commitList.innerHTML = '<div class="gh-empty err">' + esc(e.message || String(e)) + '</div>';
+    }
+  }
+
+  async function runRestoreCommit(sha, msg) {
+    if (state.busy) { toast('지금 작업 중이에요'); return; }
+    el.commitsStatus.textContent = '복원 커밋을 만드는 중…';
+    try {
+      var res = await CS.github.restoreCommit(ghCfg(), { repo: state.settings.gh.repo, branch: state.settings.gh.branch || undefined, sha: sha, message: msg || '' });
+      el.commitsStatus.textContent = '복원 완료 · 새 커밋 ' + String(res.commit || '').slice(0, 7) + ' → ' + String(res.restoredTo || '').slice(0, 7) + ' 시점의 트리';
+      toast('복원 커밋 생성됨 · ' + String(res.commit || '').slice(0, 7));
+      state.gh.files = null;
+      if (state.gh.tab === 'files') ghLoadFiles(state.gh.path);
+      var keep = el.commitsStatus.textContent;
+      var res2 = await CS.github.listCommits(ghCfg(), { repo: state.settings.gh.repo, branch: state.settings.gh.branch || undefined, per_page: 15 });
+      if (res2 && res2.commits) {
+        var cur = el.commitList.innerHTML;
+        // 목록만 새로 다시 그린다 (안내 문구 유지)
+        var html = res2.commits.map(function (c, i) {
+          var first = String(c.message || '').split('\n')[0];
+          return '<div class="commit-item" data-commit-sha="' + esc(c.sha) + '">' +
+            '<div class="commit-info"><div class="commit-msg">' + (i === 0 ? '<span class="pill">최신</span> ' : '') + esc(first || '(메시지 없음)') + '</div>' +
+            '<div class="commit-sub"><code>' + esc(String(c.sha).slice(0, 7)) + '</code> · ' + esc(c.author || '') + ' · ' + esc(fmtTime(c.date)) + '</div></div>' +
+            '<button type="button" class="btn-ghost restore-btn" data-action="restore-commit" data-sha="' + esc(c.sha) + '" data-msg="' + esc(first) + '">이 시점으로 복원</button>' +
+            '<div class="restore-confirm" data-confirm-for="' + esc(c.sha) + '" hidden>' +
+            '<div class="hint">현재 파일 전체가 이 커밋(' + esc(String(c.sha).slice(0, 7)) + ') 시점으로 돌아가고, 새 복원 커밋이 생겨요. 기록은 지워지지 않아요. 실행할까요?</div>' +
+            '<div class="row end"><button type="button" class="btn-ghost" data-action="cancel-restore" data-sha="' + esc(c.sha) + '">취소</button>' +
+            '<button type="button" class="btn-primary" data-action="confirm-restore" data-sha="' + esc(c.sha) + '" data-msg="' + esc(first) + '">복원 실행</button></div></div></div>';
+        }).join('');
+        el.commitList.innerHTML = html;
+        el.commitsStatus.textContent = keep;
+      }
+    } catch (e) {
+      el.commitsStatus.textContent = '복원 실패: ' + (e.message || String(e));
+    }
+  }
 
   /* ────────────────────────────── 시트 열기/닫기 ────────────────────────────── */
   function openOverlay(id) {
@@ -1380,7 +1840,7 @@
     if (!$$('.overlay:not([hidden])').length) document.body.classList.remove('no-scroll');
   }
   function closeAllOverlays() {
-    ['settingsOverlay', 'githubOverlay', 'historyOverlay', 'fileOverlay', 'logOverlay', 'updateOverlay'].forEach(closeOverlay);
+    ['settingsOverlay', 'githubOverlay', 'historyOverlay', 'fileOverlay', 'logOverlay', 'commitsOverlay', 'updateOverlay'].forEach(closeOverlay);
   }
 
   function openSettings() {
@@ -1393,8 +1853,8 @@
     renderGithubSheet();
     openOverlay('githubOverlay');
     if (state.settings.gh.pat && state.settings.gh.repo) {
-      if (state.gh.tab === 'files' && !state.gh.files && !state.gh.loading) ghLoadFiles(state.gh.path);
-      if (state.gh.tab === 'actions' && !state.gh.workflows && !state.gh.loading) ghLoadActions();
+      if (state.gh.tab === 'files' && !state.gh.files && !state.gh.filesLoading) ghLoadFiles(state.gh.path);
+      if (state.gh.tab === 'actions' && !state.gh.workflows && !state.gh.actionsLoading) ghLoadActions();
     }
   }
   function openHistory() {
@@ -1403,13 +1863,21 @@
   }
 
   function renderHistoryList() {
+    var curRepo = state.settings.gh.repo || '';
     var list = state.sessions.slice().sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); });
+    if (state.histFilter === 'repo' && curRepo) {
+      list = list.filter(function (s) { return (s.repo || '') === curRepo; });
+    }
+    if (el.histFilter) {
+      $$('#histFilter [data-histfilter]').forEach(function (b) { b.classList.toggle('on', b.getAttribute('data-histfilter') === state.histFilter); });
+    }
     el.historyList.innerHTML = list.map(function (s) {
       var count = (s.messages || []).filter(function (m) { return m.role === 'user'; }).length;
+      var repo = s.repo || '';
       return '<div class="hist-item' + (s.id === state.activeId ? ' on' : '') + '" data-sid="' + esc(s.id) + '">' +
         '<button type="button" class="hist-main" data-switch="' + esc(s.id) + '">' +
         '<span class="hist-title">' + esc(s.title || '새 대화') + '</span>' +
-        '<span class="hist-sub">' + esc(fmtTime(s.updatedAt)) + ' · ' + count + '개 질문</span></button>' +
+        '<span class="hist-sub">' + (repo ? '<span class="hist-repo">' + esc(repo) + '</span> · ' : '') + esc(fmtTime(s.updatedAt)) + ' · ' + count + '개 질문</span></button>' +
         '<button type="button" class="hist-del" data-del="' + esc(s.id) + '" aria-label="삭제">' + TRASH_SVG + '</button>' +
         '</div>';
     }).join('') || '<div class="gh-empty">대화가 없어요</div>';
@@ -1585,14 +2053,41 @@
       el.input.focus();
     });
 
-    // 오버레이 닫기 (백드롭 · [data-close] · ✕) + 아티팩트 다운로드
+    // 오버레이 닫기 (백드롭 · [data-close] · ✕) + 아티팩트 다운로드 + 커밋 복원 + 자동 오류 수정
     document.addEventListener('click', function (ev) {
-      var dl = ev.target.closest && ev.target.closest('[data-action="download-artifact"]');
+      var t = ev.target;
+      var rmAtt = t.closest && t.closest('[data-action="remove-attach"]');
+      if (rmAtt) {
+        var rid = rmAtt.getAttribute('data-id');
+        state.attachments = state.attachments.filter(function (a) { return a.id !== rid; });
+        renderAttachRow();
+        return;
+      }
+      var dl = t.closest && t.closest('[data-action="download-artifact"]');
       if (dl) { downloadArtifactFromButton(dl); return; }
-      var closer = ev.target.closest && ev.target.closest('[data-close]');
+      var af = t.closest && t.closest('[data-autofix-run]');
+      if (af) {
+        if (el.logOverlay && !el.logOverlay.hidden) closeOverlay('logOverlay');
+        startAutoFix(af.getAttribute('data-autofix-run'), af.getAttribute('data-autofix-label') || '');
+        return;
+      }
+      var rc = t.closest && t.closest('[data-action="restore-commit"]');
+      if (rc) {
+        var sha = rc.getAttribute('data-sha');
+        $$('.restore-confirm', el.commitList).forEach(function (x) { x.hidden = (x.getAttribute('data-confirm-for') !== sha); });
+        return;
+      }
+      var cr = t.closest && t.closest('[data-action="cancel-restore"]');
+      if (cr) {
+        $$('.restore-confirm', el.commitList).forEach(function (x) { x.hidden = true; });
+        return;
+      }
+      var cf = t.closest && t.closest('[data-action="confirm-restore"]');
+      if (cf) { runRestoreCommit(cf.getAttribute('data-sha'), cf.getAttribute('data-msg') || ''); return; }
+      var closer = t.closest && t.closest('[data-close]');
       if (closer) {
         var key = closer.getAttribute('data-close');
-        var map = { settings: 'settingsOverlay', github: 'githubOverlay', history: 'historyOverlay', file: 'fileOverlay', log: 'logOverlay', update: 'updateOverlay' };
+        var map = { settings: 'settingsOverlay', github: 'githubOverlay', history: 'historyOverlay', file: 'fileOverlay', log: 'logOverlay', commits: 'commitsOverlay', update: 'updateOverlay' };
         if (map[key]) closeOverlay(map[key]);
       }
     });
@@ -1641,8 +2136,16 @@
       }
     });
     el.btnSend.addEventListener('click', function () {
-      if (state.busy) stopGeneration();
+      if (state.busy || (state.autofix && state.autofix.active)) stopGeneration();
       else sendMessage(el.input.value);
+    });
+    el.btnAttach.addEventListener('click', function () {
+      if (state.attachments.length >= CS.MAX_IMAGES) { toast('사진은 최대 ' + CS.MAX_IMAGES + '장까지 붙일 수 있어요'); return; }
+      el.imageInput.value = '';
+      el.imageInput.click();
+    });
+    el.imageInput.addEventListener('change', function () {
+      addAttachmentFiles(el.imageInput.files);
     });
 
     // ── 설정 시트
@@ -1709,6 +2212,8 @@
       saveSettings(); flashSaved();
       state.gh.files = null; state.gh.workflows = null; state.gh.runs = null; state.gh.path = '';
       el.ghRepoSelect.value = state.settings.gh.repo;
+      var s0 = currentSession();
+      if (s0 && !s0.messages.length) s0.repo = state.settings.gh.repo;
     });
     el.btnLoadRepos.addEventListener('click', loadReposForSettings);
     el.setGhBranch.addEventListener('input', function () {
@@ -1718,6 +2223,16 @@
     el.setConfirmWrite.addEventListener('change', function () {
       state.settings.gh.confirmWrite = !!el.setConfirmWrite.checked;
       saveSettings(); flashSaved();
+    });
+    el.setAutoFix.addEventListener('change', function () {
+      state.settings.autoFix = !!el.setAutoFix.checked;
+      saveSettings(); flashSaved();
+      if (state.gh.runs) renderGhActions();
+    });
+    el.setDailyLimit.addEventListener('input', function () {
+      var v = parseFloat(el.setDailyLimit.value);
+      state.settings.dailyLimitUsd = (isFinite(v) && v >= 0) ? v : 0;
+      saveSettings(); flashSaved(); updateCostFoot();
     });
     el.setGhApiBase.addEventListener('change', function () {
       state.settings.gh.apiBase = stripSlash(el.setGhApiBase.value) || 'https://api.github.com';
@@ -1751,8 +2266,8 @@
     el.btnCheckUpdate.addEventListener('click', checkUpdateNow);
 
     // ── GitHub 시트
-    el.ghTabFiles.addEventListener('click', function () { state.gh.tab = 'files'; renderGithubSheet(); if (!state.gh.files && !state.gh.loading) ghLoadFiles(state.gh.path); });
-    el.ghTabActions.addEventListener('click', function () { state.gh.tab = 'actions'; renderGithubSheet(); if (!state.gh.workflows && !state.gh.loading) ghLoadActions(); });
+    el.ghTabFiles.addEventListener('click', function () { state.gh.tab = 'files'; renderGithubSheet(); if (!state.gh.files && !state.gh.filesLoading) ghLoadFiles(state.gh.path); });
+    el.ghTabActions.addEventListener('click', function () { state.gh.tab = 'actions'; renderGithubSheet(); if (!state.gh.workflows && !state.gh.actionsLoading) ghLoadActions(); });
     el.ghFilesRefresh.addEventListener('click', function () { ghLoadFiles(state.gh.path); });
     el.ghActionsRefresh.addEventListener('click', ghLoadActions);
     el.ghRefreshRepos.addEventListener('click', loadReposForSettings);
@@ -1761,6 +2276,8 @@
       saveSettings();
       state.gh.files = null; state.gh.workflows = null; state.gh.runs = null; state.gh.path = '';
       el.setGhRepo.value = state.settings.gh.repo;
+      var s0 = currentSession();
+      if (s0 && !s0.messages.length) s0.repo = state.settings.gh.repo;
       renderGithubSheet();
       if (state.settings.gh.repo && state.settings.gh.pat) {
         if (state.gh.tab === 'files') ghLoadFiles('');
@@ -1780,9 +2297,24 @@
       else openFileModal(path);
     });
     el.ghRunList.addEventListener('click', function (ev) {
+      var af = ev.target.closest('[data-autofix-run]');
+      if (af) { startAutoFix(af.getAttribute('data-autofix-run'), af.getAttribute('data-autofix-label') || ''); return; }
       var b = ev.target.closest('[data-run-id]');
       if (b) openRunLogs(b.getAttribute('data-run-id'));
     });
+    el.btnGhCommits.addEventListener('click', openCommitsModal);
+    el.projectNotes.addEventListener('input', function () {
+      var repo = state.settings.gh.repo;
+      if (repo) setProjectNotes(repo, el.projectNotes.value);
+    });
+    if (el.histFilter) {
+      el.histFilter.addEventListener('click', function (ev) {
+        var b = ev.target.closest('[data-histfilter]');
+        if (!b) return;
+        state.histFilter = b.getAttribute('data-histfilter');
+        renderHistoryList();
+      });
+    }
 
     // ── 파일 모달
     el.btnFileEdit.addEventListener('click', function () {
@@ -1828,10 +2360,13 @@
     window.CS_APP = {
       version: CS.APP_VERSION,
       getState: function () {
-        return { preset: state.settings.preset, model: modelNow(), baseUrl: baseUrlNow(), busy: state.busy, activeId: state.activeId,
+        var s = currentSession();
+        return { preset: state.settings.preset, model: modelNow(), resolvedModel: s ? resolveModelForTurn(s) : modelNow(), baseUrl: baseUrlNow(), busy: state.busy, activeId: state.activeId,
           veniceNoSystemPrompt: state.settings.veniceNoSystemPrompt !== false,
-      veniceMaxTokens: state.settings.veniceMaxTokens,
-      ghRepo: state.settings.gh.repo, confirmWrite: state.settings.gh.confirmWrite, sessionCount: state.sessions.length };
+          veniceMaxTokens: state.settings.veniceMaxTokens,
+          ghRepo: state.settings.gh.repo, confirmWrite: state.settings.gh.confirmWrite, sessionCount: state.sessions.length,
+          attachments: state.attachments.length, autofixActive: !!(state.autofix && state.autofix.active), autofixCycle: state.autofix ? state.autofix.cycle : 0,
+          todayUsd: state.usage.todayUsd, totalUsd: state.usage.totalUsd, sessionUsd: sessionCost(s), dailyLimitUsd: state.settings.dailyLimitUsd, sessionRepo: s ? (s.repo || '') : '' };
       }
     };
   }

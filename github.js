@@ -216,6 +216,60 @@
     };
   }
 
+  /* ── 커밋 기록 · 이전 시점으로 되돌리기 ───────────────── */
+  async function listCommits(cfg, args) {
+    args = args || {};
+    var repo = repoArg(args.repo, cfg && cfg.repo);
+    var per = Math.max(1, Math.min(30, parseInt(args.per_page, 10) || 15));
+    var ref = args.branch || args.ref || '';
+    var data = await api(cfg, '/repos/' + repo + '/commits?per_page=' + per + (ref ? '&sha=' + encodeURIComponent(ref) : ''));
+    var commits = (Array.isArray(data) ? data : []).map(function (c) {
+      var cm = c.commit || {};
+      return {
+        sha: c.sha, message: cm.message || '',
+        author: (cm.author && cm.author.name) || '', date: (cm.author && cm.author.date) || '',
+        html_url: c.html_url || ''
+      };
+    });
+    return { ok: true, repo: repo, commits: commits };
+  }
+
+  /*
+   * 예전 커밋과 같은 tree 로 새 커밋을 만든 뒤 브랜치 ref 를 그 새 커밋으로 옭긴다 (록백, 기록은 보존).
+   * 1) GET git/ref/heads/{branch} → 현재 head sha  2) GET git/commits/{target} → 옛 tree sha
+   * 3) POST git/commits {tree, parents:[head]}  4) PATCH git/refs/heads/{branch} {sha}
+   */
+  async function restoreCommit(cfg, args) {
+    args = args || {};
+    var repo = repoArg(args.repo, cfg && cfg.repo);
+    var target = String(args.sha || '').trim();
+    if (!/^[0-9a-f]{7,40}$/i.test(target)) throw new Error('복원할 커밋 SHA가 올바르지 않아요.');
+    var branch = String(args.branch || '').trim();
+    if (!branch) {
+      try { branch = (await api(cfg, '/repos/' + repo)).default_branch || 'main'; } catch (e) { branch = 'main'; }
+    }
+    var ref = await api(cfg, '/repos/' + repo + '/git/ref/heads/' + encodeURIComponent(branch));
+    var headSha = ref && ref.object && ref.object.sha;
+    if (!headSha) throw new Error('브랜치의 최신 커밋을 확인하지 못했어요.');
+    var targetCommit = await api(cfg, '/repos/' + repo + '/git/commits/' + encodeURIComponent(target));
+    var treeSha = targetCommit && targetCommit.tree && targetCommit.tree.sha;
+    if (!treeSha) throw new Error('되돌릴 커밋의 트리를 확인하지 못했어요.');
+    var firstLine = String(args.message || '').split('\n')[0].slice(0, 60);
+    var msg = 'revert: restore to ' + target.slice(0, 7) + (firstLine ? ' — ' + firstLine : '');
+    var created = await api(cfg, '/repos/' + repo + '/git/commits', {
+      method: 'POST', body: { message: msg, tree: treeSha, parents: [headSha] }
+    });
+    var newSha = created && created.sha;
+    if (!newSha) throw new Error('복원 커밋을 만들지 못했어요.');
+    await api(cfg, '/repos/' + repo + '/git/refs/heads/' + encodeURIComponent(branch), {
+      method: 'PATCH', body: { sha: newSha, force: false }
+    });
+    return {
+      ok: true, repo: repo, branch: branch, restoredTo: target, previousHead: headSha,
+      tree: treeSha, commit: newSha, message: msg
+    };
+  }
+
   /* ── 도구 5: 워크플로 목록 ──────────────────────────── */
   async function listWorkflows(cfg, args) {
     args = args || {};
@@ -391,6 +445,8 @@
     writeFile: writeFile,
     listWorkflows: listWorkflows,
     listRuns: listRuns,
+    listCommits: listCommits,
+    restoreCommit: restoreCommit,
     listArtifacts: listArtifacts,
     downloadArtifact: downloadArtifact,
     getRunLogs: getRunLogs,
