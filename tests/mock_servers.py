@@ -302,6 +302,10 @@ class LlmHandler(BaseHandler):
                 return
 
             text, calls = self._scenario(last_user, tool_count, last_tool, last_user_images)
+            slow_tool = ('AGENT: steer slow' in last_user) and tool_count == 0
+            slow_final = ('AGENT: steer final' in last_user) and tool_count == 1
+            if slow_tool and calls:
+                time.sleep(1.2)  # e2e가 작업 중 추가 지시를 보낼 시간을 준다
             if calls:
                 for i, c in enumerate(calls):
                     # 이름/ID 먼저, 인자(arguments)는 두 조각으로 나눠 보내 누적 파싱을 검증한다
@@ -321,7 +325,7 @@ class LlmHandler(BaseHandler):
                 parts = re.findall(r'\S+\s*', text) or [text]
                 for p in parts:
                     w(sse_event({'choices': [{'index': 0, 'delta': {'content': p}}]}))
-                    time.sleep(0.015)
+                    time.sleep(0.28 if slow_final else 0.015)
                 w(sse_event({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]}))
                 w(sse_event(usage_chunk))
                 w('data: [DONE]\n\n')
@@ -343,6 +347,85 @@ class LlmHandler(BaseHandler):
             return '실패 로그(AssertionError: expected 2 but got 3)를 확인하고 src/app.js를 고쳐 커밋했어요. 새 빌드를 기다려 주세요.', []
         if last_user_images > 0 and tool_count == 0:
             return ('첨부한 이미지 %d장을 확인했어요. 화면에서 말씀하신 부분을 기준으로 고치는 방법을 안내할게요.' % last_user_images), []
+        # ── v1.3.1: 작업 중 추가 지시(스티어링) ──
+        if 'README.md를 읽어서 요약' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_steer_read_1', 'type': 'function', 'function': {'name': 'gh_read_file', 'arguments': json.dumps({'path': 'README.md'})}}]
+            return '추가 지시 반영 완료: README.md를 읽고 요약했어요. Demo 저장소 안내 파일입니다.', []
+        if 'src/app.js도 확인' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_steer_final_1', 'type': 'function', 'function': {'name': 'gh_read_file', 'arguments': json.dumps({'path': 'src/app.js'})}}]
+            return '추가 지시까지 확인해서 마무리했어요: src/app.js는 console.log 한 줄이에요.', []
+        if 'AGENT: steer slow' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_steer_slow_1', 'type': 'function', 'function': {'name': 'gh_list_workflows', 'arguments': '{}'}}]
+            return '지시 없이 끝났어요.', []
+        if 'AGENT: steer final' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_steer_fin_1', 'type': 'function', 'function': {'name': 'gh_list_workflows', 'arguments': '{}'}}]
+            if tool_count == 1:
+                return '지금 마무리하려던 최종 답변입니다. 추가 지시가 오면 이어서 처리할게요. 원래 하던 작업은 워크플로 목록 확인까지였어요.', []
+            return '추가 지시가 없을 때의 기본 마무리예요.', []
+        # ── v1.3.1: 라운드 한도(무제한 기본 · 유한 8) ──
+        if 'AGENT: ten rounds' in last_user:
+            if tool_count < 9:
+                return '', [{'id': 'call_tr_%d' % tool_count, 'type': 'function', 'function': {'name': 'gh_list_workflows', 'arguments': '{}'}}]
+            return '10라운드 연속 도구 호출을 끝까지 마쳤어요. 바꾼 파일은 없고 워크플로 목록만 확인했어요.', []
+        # ── v1.3.1: 빈 최종 답변 → 자동 요약 요청 가드 ──
+        if '한 작업과 결과' in last_user and '요약해 줘' in last_user:
+            return '요약: 방금 워크플로 목록(CI·Pages)을 확인했어요. 바꾼 파일은 없어요. 다음: 원하는 수정을 말해 주세요.', []
+        if 'AGENT: silent tools' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_silent_1', 'type': 'function', 'function': {'name': 'gh_list_workflows', 'arguments': '{}'}}]
+            return '', []
+        # ── v1.3.1: 안티 루프 ──
+        if 'AGENT: dup read' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_dup_1', 'type': 'function', 'function': {'name': 'gh_read_file', 'arguments': json.dumps({'path': 'README.md'})}}]
+            if tool_count == 1:
+                return '', [{'id': 'call_dup_2', 'type': 'function', 'function': {'name': 'gh_read_file', 'arguments': json.dumps({'path': ' /README.md '})}}]
+            return '이미 읽은 파일이라 GitHub에 다시 요청하지 않았어요.', []
+        if 'AGENT: read streak' in last_user:
+            reads = [
+                ('gh_list_files', {'path': ''}),
+                ('gh_read_file', {'path': 'README.md'}),
+                ('gh_read_file', {'path': 'src/app.js'}),
+                ('search_repo', {'query': 'console'}),
+            ]
+            if tool_count < 4:
+                nm, ar = reads[tool_count]
+                return '', [{'id': 'call_rs_%d' % tool_count, 'type': 'function', 'function': {'name': nm, 'arguments': json.dumps(ar)}}]
+            return '충분히 읽은 뒤 답변했어요: README.md와 src/app.js를 확인했어요.', []
+        if 'AGENT: write resets' in last_user:
+            seq = [
+                ('gh_list_files', {'path': ''}),
+                ('gh_read_file', {'path': 'README.md'}),
+                ('gh_read_file', {'path': 'src/app.js'}),
+                ('search_repo', {'query': 'console'}),
+                ('gh_write_file', {'path': 'streak.txt', 'content': 'written after reads\n', 'message': 'test: write resets read cache'}),
+                ('gh_read_file', {'path': 'README.md'}),
+                ('gh_read_file', {'path': 'src/app.js'}),
+            ]
+            if tool_count < len(seq):
+                nm, ar = seq[tool_count]
+                return '', [{'id': 'call_wr_%d' % tool_count, 'type': 'function', 'function': {'name': nm, 'arguments': json.dumps(ar)}}]
+            return '읽기 4회 → 쓰기 → 다시 읽기까지 확인했어요.', []
+        # ── v1.3.1: Auto 2라운드 승격 ──
+        if 'AGENT: auto two rounds' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_at_1', 'type': 'function', 'function': {'name': 'gh_list_workflows', 'arguments': '{}'}}]
+            return 'Auto 두 라운드 작업을 마쳤어요.', []
+        # ── v1.3.1: patch_file 매칭 보강 ──
+        if 'AGENT: patch loose' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_ploose_1', 'type': 'function', 'function': {'name': 'patch_file', 'arguments': json.dumps({
+                    'path': 'README.md', 'old_text': '  # Demo  \n\n  Direct patched README  ', 'new_text': '# Demo\n\nLoosely patched README\n', 'message': 'docs: patch loose match'})}}]
+            return '들여쓰기·줄 끝 공백을 무시하고 부분 수정했어요.', []
+        if 'AGENT: patch hint' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_phint_1', 'type': 'function', 'function': {'name': 'patch_file', 'arguments': json.dumps({
+                    'path': 'README.md', 'old_text': 'no such text anywhere in this file', 'new_text': 'x', 'message': 'docs: hint'})}}]
+            return '찾지 못해서 read_file_range/write_file 힌트를 안내했어요.', []
         if 'AGENT: fix readme' in last_user:
             if tool_count == 0:
                 return '', [{'id': 'call_ls_1', 'type': 'function', 'function': {'name': 'gh_list_files', 'arguments': json.dumps({'path': ''})}}]

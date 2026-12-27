@@ -1,9 +1,11 @@
-/* Code Studio v1.3.0 — 폰에서 GitHub 저장소를 읽고 고치고 커밋·Actions 로그까지 보는 AI 코딩 PWA
+/* Code Studio v1.3.1 — 폰에서 GitHub 저장소를 읽고 고치고 커밋·Actions 로그까지 보는 AI 코딩 PWA
  * - API 키·GitHub 토큰은 브라우저 localStorage에만 저장한다 (저장소·DOM·대화 기록에 남기지 않음)
  * - LLM은 OpenAI 호환 /chat/completions (스트리밍 + tools function calling)
- * - 도구 호출 결과를 모델에 되돌려 보내는 멀티턴 에이전트 루프 (최대 8라운드, 중간 중단 가능)
+ * - 도구 호출 결과를 모델에 되돌려 보내는 멀티턴 에이전트 루프 (라운드 한도 기본 무제한 · 유한 한도 선택 가능 · ■ 중단)
  * - v1.3.0: 새 앱 원클릭 생성(PWA/APK 템플릿) · Pages 상태/라이브 열기 · 워크플로 추가 · 백업/복원 ·
- *   iframe 샌드박스 미리보기 · patch_file + Diff · ko-KR 음성 받아쓰기 · search_repo/read_file_range · Codespaces */
+ *   iframe 샌드박스 미리보기 · patch_file + Diff · ko-KR 음성 받아쓰기 · search_repo/read_file_range · Codespaces
+ * - v1.3.1: 라운드 무제한 기본 + 유한 한도/계속하기 · 작업 중 추가 지시(스티어링) · 답변 강화(시스템 프롬프트 + 빈 답변 요약 가드) ·
+ *   도구 로그 '작업 기록 (N개)' 접기 · 반복 읽기 캐시/힌트 · Auto 2라운드 승격 · patch_file 매칭 보강 · 플레이스홀더 1줄 */
 (function () {
   'use strict';
 
@@ -35,6 +37,7 @@
       veniceMaxTokens: 16384,
       veniceMediaBase: '',
       dailyLimitUsd: 0.5,
+      maxRounds: 0, // v1.3.1: 0 = 무제한(기본)
       autoFix: true,
       systemPrompt: CS.DEFAULT_SYSTEM_PROMPT,
       gh: {
@@ -65,6 +68,9 @@
     if (typeof s.veniceMaxTokens === 'number' && isFinite(s.veniceMaxTokens)) out.veniceMaxTokens = s.veniceMaxTokens;
     if (typeof s.veniceMediaBase === 'string') out.veniceMediaBase = s.veniceMediaBase.trim();
     if (typeof s.dailyLimitUsd === 'number' && isFinite(s.dailyLimitUsd) && s.dailyLimitUsd >= 0) out.dailyLimitUsd = s.dailyLimitUsd;
+    // v1.3.1: 예전 설정에 maxRounds 필드가 없으면 0(무제한)으로 자동 간주한다
+    if (typeof s.maxRounds === 'number' && isFinite(s.maxRounds) && s.maxRounds >= 0) out.maxRounds = Math.floor(s.maxRounds);
+    else out.maxRounds = 0;
     if (typeof s.autoFix === 'boolean') out.autoFix = s.autoFix;
     if (s.models && typeof s.models === 'object') {
       CS.PRESET_ORDER.forEach(function (k) { if (typeof s.models[k] === 'string') out.models[k] = s.models[k]; });
@@ -162,6 +168,10 @@
     abortCtrl: null,
     statusText: '',
     turnRound: 0,
+    pendingSteer: [], // v1.3.1: 작업 중 추가 지시 큐 (다음 라운드 요청 직전에 messages에 반영)
+    turnCache: null, // v1.3.1: 한 턴 안 반복 읽기 캐시/힌트 상태 (newTurnCache)
+    summaryNudged: false, // v1.3.1: 최종 답변 없이 끝났을 때 자동 요약 요청을 한 번만 보내기 위한 플래그
+    turnHadTools: false,
     reg: null,
     swWaiting: null,
     attachments: [],
@@ -286,7 +296,8 @@
     var auto = CS.PRESETS.venice.auto;
     var strong = false;
     if (state.autofix && state.autofix.active) strong = true;
-    if (state.turnRound >= 3) strong = true; // 도구를 여러 라운드 쓰는 복잡한 작업
+    if (state.turnRound >= 2) strong = true; // v1.3.1: 도구를 2라운드 이상 쓰는 복잡한 작업이면 바로 승격
+    if (state.turnCache && state.turnCache.dupDetected) strong = true; // 같은 파일·검색 반복 탐지 → 바로 승격
     var text = '';
     var lastUserIdx = -1;
     for (var i = session.messages.length - 1; i >= 0; i--) {
@@ -306,7 +317,7 @@
   /* ────────────────────────────── DOM 참조 ────────────────────────────── */
   var el = {};
   function cacheEls() {
-    ['chatScroll', 'welcome', 'messages', 'statusLine', 'input', 'btnSend', 'btnAttach', 'imageInput', 'attachRow', 'btnHistory', 'btnModel', 'btnGithub', 'btnNew', 'btnSettings',
+    ['chatScroll', 'welcome', 'messages', 'statusLine', 'input', 'btnSend', 'btnSteer', 'btnAttach', 'imageInput', 'attachRow', 'btnHistory', 'btnModel', 'btnGithub', 'btnNew', 'btnSettings',
       'presetLabel', 'modelLabel', 'composerFoot', 'toast',
       'settingsOverlay', 'presetChips', 'presetDesc', 'setBaseUrl', 'btnResetBaseUrl', 'setApiKey', 'modelChips', 'setModel',
       'veniceOpts', 'setVeniceNoSys', 'setVeniceMaxTokens',
@@ -332,7 +343,8 @@
       'btnBackupExport', 'btnBackupImport', 'backupInput', 'setBackupUsage', 'backupHint',
       'btnNewApp', 'btnGhPreview', 'btnPagesCheck', 'btnGhWorkflowAdd', 'ghLiveLink', 'ghCodespacesLink', 'ghPagesStatus', 'ghWorkflowStatus',
       'newAppOverlay', 'newAppName', 'newAppTypeChips', 'newAppVisChips', 'newAppDesc', 'newAppWhat', 'newAppSteps', 'btnCreateApp', 'newAppStatus', 'newAppResult', 'newAppRepoLink', 'newAppLiveLink',
-      'previewOverlay', 'previewTitle', 'previewStatus', 'previewFrame', 'btnPreviewRefresh'
+      'previewOverlay', 'previewTitle', 'previewStatus', 'previewFrame', 'btnPreviewRefresh',
+      'roundChips'
     ].forEach(function (id) { el[id] = document.getElementById(id); });
   }
 
@@ -750,12 +762,55 @@
     return msg;
   }
 
+  /* ────────────────────────────── v1.3.1: 안티 루프 (반복 탐색 방지) ────────────────────────────── */
+  var READ_CACHE_TOOLS = { gh_read_file: true, read_file_range: true, search_repo: true, gh_list_files: true };
+  var DUP_READ_NOTE = '이미 이번 턴에 읽은 내용입니다. 다시 읽지 말고 바로 수정하거나 사용자에게 답변하세요.';
+  var READ_NUDGE_TEXT = '충분히 읽었습니다. 이제 더 탐색하지 말고 바로 수정(patch_file/write_file)하거나 현재 파악한 내용으로 사용자에게 한국어 답변을 하세요.';
+  function newTurnCache() { return { reads: {}, readStreak: 0, nudgeActive: false, dupDetected: false }; }
+  /* 같은 (tool, normalized_args) 판별용 키: 공백·앞뒤 슬래시·빈 값·repo 기본값을 정규화한다 */
+  function readCacheKey(name, args) {
+    args = args || {};
+    var norm = {};
+    Object.keys(args).sort().forEach(function (k) {
+      var v = args[k];
+      if (v === undefined || v === null || v === '') return;
+      if (typeof v === 'string') v = v.trim();
+      if (k === 'path' && typeof v === 'string') v = v.replace(/^\/+|\/+$/g, '');
+      if (typeof v === 'number' || typeof v === 'boolean') v = String(v);
+      if (typeof v !== 'string') return;
+      norm[k] = v;
+    });
+    if (!norm.repo) norm.repo = state.settings.gh.repo || '';
+    return name + '|' + JSON.stringify(norm);
+  }
+  function updateStepStatus(text) {
+    state.statusText = text || '';
+    if (!el.statusLine) return;
+    el.statusLine.hidden = !state.statusText;
+    el.statusLine.textContent = state.statusText || '';
+  }
+  function stepPrefix() { return state.turnRound > 1 ? state.turnRound + '라운드 · ' : ''; }
+
   async function executeToolCall(session, call) {
     var name = call.function && call.function.name;
     var args = safeParse(call.function && call.function.arguments) || {};
     if (typeof args !== 'object' || Array.isArray(args)) args = {};
-    el.statusLine.textContent = '도구 실행 중 · ' + toolLabel(name) + '…';
-    el.statusLine.hidden = false;
+    var tc = state.turnCache || (state.turnCache = newTurnCache());
+    var isReadTool = !!READ_CACHE_TOOLS[name];
+    var readKey = isReadTool ? readCacheKey(name, args) : '';
+    if (isReadTool) {
+      tc.readStreak += 1;
+      if (tc.reads[readKey]) {
+        // 이미 이번 턴에 같은 (도구, 인자)로 읽었다 → GitHub에 다시 요청하지 않고 짧은 메모만 돌려준다
+        tc.dupDetected = true;
+        if (tc.readStreak >= 4) tc.nudgeActive = true;
+        var dupTarget = targetFromArgs(name, args);
+        var dupMeta = { ok: true, blocked: false, cached: true, label: toolLabel(name), target: dupTarget, summary: '중복 읽기 건너뜀 · 이미 이번 턴에 읽은 내용', detailsText: DUP_READ_NOTE, diff: null };
+        return pushToolMessage(session, call, name, JSON.stringify({ ok: true, duplicate: true, cached: true, message: DUP_READ_NOTE }), dupMeta);
+      }
+    }
+    var stepTarget = targetFromArgs(name, args);
+    updateStepStatus(stepPrefix() + '도구 실행 중 · ' + toolLabel(name) + (stepTarget ? ' · ' + stepTarget : '') + '…');
     var content = '', meta = null;
     try {
       if (name === 'gh_write_file') {
@@ -803,7 +858,18 @@
       content = JSON.stringify({ ok: false, error: emsg });
       meta = { ok: false, blocked: false, label: toolLabel(name), target: targetFromArgs(name, args), summary: emsg, detailsText: emsg, diff: null };
     }
-    el.statusLine.hidden = true;
+    updateStepStatus('');
+    if (isReadTool && meta && meta.ok) {
+      tc.reads[readKey] = true;
+      if (tc.readStreak >= 4) tc.nudgeActive = true;
+    }
+    if (WRITE_TOOLS[name] && meta && meta.ok) {
+      // 쓰기 성공 → 캐시·연속 읽기 카운트 초기화 (쓴 뒤에는 다시 읽어 확인할 수 있게)
+      tc.reads = {};
+      tc.readStreak = 0;
+      tc.nudgeActive = false;
+      tc.dupDetected = false;
+    }
     return pushToolMessage(session, call, name, content, meta);
   }
 
@@ -817,14 +883,13 @@
       if (typeof args.old_text !== 'string' || typeof args.new_text !== 'string') return false;
       // 비밀값이 들어 있으면 승인 카드 없이 executeToolCall의 차단 카드로 보낸다
       if (scanSecret(args.new_text)) return false;
-      el.statusLine.textContent = '바뀐 내용을 준비하는 중…';
-      el.statusLine.hidden = false;
+      updateStepStatus(stepPrefix() + '바뀐 내용을 준비하는 중…');
       var oldP = null, shaP = '';
       try {
         var curP = await CS.github.readFile(ghCfg(), { repo: args.repo, path: args.path, ref: args.branch });
         oldP = curP.content; shaP = curP.sha || '';
       } catch (e) { oldP = null; }
-      el.statusLine.hidden = true;
+      updateStepStatus('');
       if (oldP == null) return false; // executeToolCall이 오류 카드로 안내한다
       var patchedP = CS.github.applyExactPatch(oldP, args.old_text, args.new_text);
       if (!patchedP.ok) return false; // 오류 카드로 모델에 되돌려 준다
@@ -841,14 +906,13 @@
     if (typeof args.content !== 'string') return false;
     // 비밀값이 들어 있으면 승인 카드도 띄우지 않고 바로 차단 경로로 보낸다
     if (scanSecret(args.content)) return false;
-    el.statusLine.textContent = '변경 내용을 준비하는 중…';
-    el.statusLine.hidden = false;
+    updateStepStatus(stepPrefix() + '변경 내용을 준비하는 중…');
     var oldContent = null, exists = false;
     try {
       var cur = await CS.github.readFile(ghCfg(), { repo: args.repo, path: args.path, ref: args.branch });
       oldContent = cur.content; exists = true;
     } catch (e) { oldContent = null; }
-    el.statusLine.hidden = true;
+    updateStepStatus('');
     session.pending = { id: uid(), tool_call_id: call.id, call: call, args: args, oldContent: oldContent, exists: exists, createdAt: Date.now() };
     session.updatedAt = Date.now();
     return true;
@@ -862,11 +926,16 @@
     var sessRepo = (session && session.repo) || state.settings.gh.repo || '';
     var notes = sessRepo ? projectNotes(sessRepo).trim() : '';
     if (notes) sys += '\n\n[프로젝트 메모 · ' + sessRepo + ']\n' + notes;
+    // v1.3.1: 쓰기 없이 읽기/검색 도구만 4회 이상 연속 호출되면 다음 요청 시스템 메시지에 1줄 힌트를 덧붙인다
+    if (state.turnCache && state.turnCache.nudgeActive) sys += '\n\n[진행 힌트]\n' + READ_NUDGE_TEXT;
     out.push({ role: 'system', content: sys });
     session.messages.forEach(function (m) {
       if (m.streaming) return;
+      if (m.hidden) return; // v1.3.1: 빈 assistant 메시지(요약 요청으로 대체됨)는 요청에서 제외
       if (m.role === 'user') {
-        if (m.images && m.images.length) {
+        if (m.internal === 'summary') {
+          out.push({ role: 'user', content: m.content });
+        } else if (m.images && m.images.length) {
           var parts = [{ type: 'text', text: m.content || '이 이미지를 보고 설명해 줘.' }];
           m.images.forEach(function (u) { parts.push({ type: 'image_url', image_url: { url: u } }); });
           out.push({ role: 'user', content: parts });
@@ -1095,14 +1164,19 @@
     notifyAgentIdle();
   }
   function stopGeneration() {
+    // ■ 중단: 추가 지시 큐와 실행 중인 스트림을 함께 깔끔하게 정지한다
+    var hadQueued = state.pendingSteer.length > 0;
+    state.pendingSteer = [];
     if (state.autofix && state.autofix.active) {
       state.autofix.abort = true;
       if (state.abortCtrl) state.abortCtrl.abort();
+      if (hadQueued) renderMessages();
       notifyAgentIdle();
       return;
     }
-    if (!state.busy) return;
+    if (!state.busy) { if (hadQueued) renderMessages(); return; }
     if (state.abortCtrl) state.abortCtrl.abort();
+    if (hadQueued) renderMessages();
   }
 
   function handleRunError(session, e) {
@@ -1112,9 +1186,55 @@
     session.updatedAt = Date.now();
   }
 
+  /* 라운드 한도: 0 = 무제한(기본). 설정에 값이 없어도 무제한으로 본다. */
+  function roundLimit() {
+    var n = Number(state.settings.maxRounds);
+    if (!isFinite(n) || n < 0) return 0;
+    return Math.floor(n);
+  }
+
+  /* 추가 지시 큐(state.pendingSteer)를 다음 라운드 API 호출 직전에 messages에 반영한다. */
+  function flushPendingSteer(session) {
+    if (!state.pendingSteer || !state.pendingSteer.length) return false;
+    var items = state.pendingSteer.splice(0);
+    items.forEach(function (it) {
+      var m = { role: 'user', content: it.content, mid: uid(), ts: Date.now(), steer: true };
+      if (it.images && it.images.length) m.images = it.images;
+      if (it.videoNote) m.videoNote = it.videoNote;
+      session.messages.push(m);
+    });
+    session.updatedAt = Date.now();
+    saveSessions();
+    return true;
+  }
+
   async function driveAgent(session) {
-    while (state.turnRound < CS.MAX_ROUNDS) {
+    var limit = roundLimit();
+    while (true) {
+      if (limit > 0 && state.turnRound >= limit) {
+        // 유한 한도에 닿음: 큐에 남은 추가 지시가 있으면 먼저 반영해 두고 안내 + 계속하기 버튼
+        if (flushPendingSteer(session)) renderMessages();
+        session.messages.push({
+          role: 'note',
+          content: '도구 호출 ' + limit + '라운드 한도에 도달해서 멈췄어요. “계속하기”를 누르거나 “계속”이라고 보내면 이어서 진행해요.',
+          action: 'continue-rounds',
+          mid: uid(), ts: Date.now()
+        });
+        session.updatedAt = Date.now();
+        saveSessions();
+        renderMessages();
+        scrollToBottomIfNeeded(true);
+        return;
+      }
+      // 다음 라운드 API를 호출하기 직전에 작업 중 들어온 추가 지시를 messages에 반영한다
+      if (flushPendingSteer(session)) {
+        session.updatedAt = Date.now();
+        saveSessions();
+        renderMessages();
+        scrollToBottomIfNeeded();
+      }
       state.turnRound++;
+      updateStepStatus(state.turnRound > 1 ? (state.turnRound + '라운드 · 응답 작성 중…') : '응답 작성 중…');
       var msg = { role: 'assistant', content: '', streaming: true, mid: uid(), ts: Date.now() };
       session.messages.push(msg);
       session.updatedAt = Date.now();
@@ -1142,12 +1262,15 @@
       if (res && res.tool_calls && res.tool_calls.length) msg.tool_calls = res.tool_calls;
       if (res && res.aborted) {
         msg.aborted = true;
+        state.pendingSteer = [];
+        updateStepStatus('');
         session.updatedAt = Date.now();
         saveSessions();
         renderMessages();
         return;
       }
-      if (!msg.content && !(msg.tool_calls && msg.tool_calls.length)) msg.content = '(빈 응답)';
+      var hadText = !!(msg.content && msg.content.trim());
+      if (!hadText && !(msg.tool_calls && msg.tool_calls.length)) msg.content = '(빈 응답)';
       session.updatedAt = Date.now();
       saveSessions();
       renderMessages();
@@ -1155,6 +1278,7 @@
 
       // 오늘 비용 상한에 도달했으면 도구 루프를 더 굴리지 않고 멈춘다
       if (msg.usage && msg.usage.limitReached) {
+        state.pendingSteer = [];
         session.messages.push({
           role: 'note', content: '오늘 비용 상한(' + fmtUsd(Number(state.settings.dailyLimitUsd) || 0) + ' · 지금 ' + fmtUsd(state.usage.todayUsd) + ')에 도달해 여기서 멈췄어요. 한도를 올리면 계속할 수 있어요.',
           mid: uid(), ts: Date.now()
@@ -1166,7 +1290,24 @@
         return;
       }
 
-      if (!msg.tool_calls || !msg.tool_calls.length) return;
+      if (!msg.tool_calls || !msg.tool_calls.length) {
+        // (1) 마지막 라운드에서 멈추기 직전에 추가 지시가 들어왔으면 끊지 않고 다음 라운드로 이어서 처리
+        if (state.pendingSteer.length) continue;
+        // (2) 도구만 호출하다 최종 답변 없이 끝난 경우, 한 번만 요약을 요청해 반드시 말로 끝내게 한다 (추가 라운드 1회 · 비용 상한은 streamCompletion이 검사)
+        if (state.turnHadTools && !hadText && !state.summaryNudged) {
+          state.summaryNudged = true;
+          msg.content = '';
+          msg.hidden = true;
+          session.messages.push({ role: 'user', content: '지금까지 한 작업과 결과를 한국어 3줄 내로 요약해 줘.', internal: 'summary', mid: uid(), ts: Date.now() });
+          session.updatedAt = Date.now();
+          saveSessions();
+          renderMessages();
+          scrollToBottomIfNeeded(true);
+          continue;
+        }
+        return;
+      }
+      state.turnHadTools = true;
 
       // 쓰기 전 확인 옵션: gh_write_file · patch_file 호출이 있으면 승인 대기
       var writeCall = null;
@@ -1177,6 +1318,7 @@
       if (state.settings.gh.confirmWrite && writeCall) {
         var paused = await preparePending(session, writeCall);
         if (paused) {
+          updateStepStatus('');
           saveSessions();
           renderMessages();
           scrollToBottomIfNeeded(true);
@@ -1191,14 +1333,6 @@
         scrollToBottomIfNeeded();
       }
     }
-    session.messages.push({
-      role: 'note',
-      content: '도구 호출 ' + CS.MAX_ROUNDS + '라운드 한도에 도달해서 멈췄어요. 계속하려면 “계속”이라고 보내 주세요.',
-      mid: uid(), ts: Date.now()
-    });
-    session.updatedAt = Date.now();
-    saveSessions();
-    renderMessages();
   }
 
   /* 사용자 메시지를 밀어 넣고 에이전트 루프를 한 턴 돌린다 (입력창·첨부 정리는 호출한 쪽에서) */
@@ -1211,18 +1345,47 @@
     if (!session.repo && state.settings.gh.repo) session.repo = state.settings.gh.repo;
     session.updatedAt = Date.now();
     state.turnRound = 0;
+    state.summaryNudged = false;
+    state.turnHadTools = false;
+    state.turnCache = newTurnCache();
+    state.pendingSteer = [];
     saveSessions();
     renderAll();
     scrollToBottom(true);
     startBusy();
     try {
       await driveAgent(session);
+      // 마지막 라운드가 끝난 직후에 들어온 추가 지시도 끊지 않고 이어서 처리
+      while (state.pendingSteer.length && state.abortCtrl && !state.abortCtrl.signal.aborted) {
+        await driveAgent(session);
+      }
     } catch (e) {
       handleRunError(session, e);
       renderMessages();
     } finally {
       endBusy();
     }
+  }
+
+  /* v1.3.1: 작업 중(■ 중단 옆 ↑) 보낸 추가 지시 — 말풍선은 바로 띄우고 큐에 쌓아 다음 라운드 직전에 반영 */
+  function queueSteer(text, images, videoNote) {
+    var session = currentSession();
+    if (!session || !state.busy) return;
+    if (session.pending) { toast('커밋 승인 또는 취소를 먼저 눌러 주세요'); return; }
+    var hasAtt = !!(images && images.length);
+    if (!text && !hasAtt) return;
+    state.pendingSteer.push({
+      content: text || (videoNote ? '🎬 ' + videoNote : '첨부한 이미지를 확인해 줘.'),
+      images: hasAtt ? images : null,
+      videoNote: videoNote || '',
+      at: Date.now()
+    });
+    if (state.attachments.length) { state.attachments = []; renderAttachRow(); }
+    el.input.value = '';
+    autoGrow();
+    renderMessages();
+    scrollToBottom(true);
+    toast('추가 지시를 보냈어요 · 지금 단계가 끝나면 바로 반영돼요');
   }
 
   async function sendMessage(raw) {
@@ -1232,7 +1395,8 @@
     state.attachments.forEach(function (a) { if (a.kind === 'frame') frameCounts[a.videoName || 'video'] = (frameCounts[a.videoName || 'video'] || 0) + 1; });
     var videoNote = Object.keys(frameCounts).map(function (n) { return n + ' (' + frameCounts[n] + '프레임)'; }).join(', ');
     if (!text && !images.length) return;
-    if (state.busy) return;
+    // v1.3.1: 작업 중에도 입력창·전송(↑)을 잠그지 않는다 — 추가 지시는 큐에 쌓아 다음 라운드에 반영
+    if (state.busy) { queueSteer(text, images.length ? images : null, videoNote); return; }
     var session = currentSession();
     if (!session) session = newSession();
     if (session.pending) { toast('커밋 승인 또는 취소를 먼저 눌러 주세요'); return; }
@@ -1240,6 +1404,32 @@
     el.input.value = '';
     autoGrow();
     await runAgentPrompt(session, text, images.length ? images : null, videoNote);
+  }
+
+  /* 유한 라운드 한도에 멈췄을 때 “계속하기” 버튼 — 턴을 새로 세어 이어서 진행한다 */
+  async function continueRounds() {
+    var session = currentSession();
+    if (!session || state.busy || (state.autofix && state.autofix.active)) return;
+    if (session.pending) { toast('커밋 승인 또는 취소를 먼저 눌러 주세요'); return; }
+    for (var i = session.messages.length - 1; i >= 0; i--) {
+      var m = session.messages[i];
+      if (m.role === 'note' && m.action === 'continue-rounds' && !m.actionDone) { m.actionDone = true; break; }
+    }
+    state.turnRound = 0;
+    saveSessions();
+    renderMessages();
+    startBusy();
+    try {
+      await driveAgent(session);
+      while (state.pendingSteer.length && state.abortCtrl && !state.abortCtrl.signal.aborted) {
+        await driveAgent(session);
+      }
+    } catch (e) {
+      handleRunError(session, e);
+      renderMessages();
+    } finally {
+      endBusy();
+    }
   }
 
   async function confirmWrite() {
@@ -1527,11 +1717,27 @@
   }
 
   function noteHtml(m) {
-    return '<div class="note' + (m.error ? ' error' : '') + '">' + esc(m.content) + '</div>';
+    var btn = '';
+    if (m.action === 'continue-rounds') {
+      btn = ' <button type="button" class="note-btn" data-action="continue-rounds"' + (m.actionDone ? ' disabled' : '') + '>계속하기</button>';
+    }
+    return '<div class="note' + (m.error ? ' error' : '') + '">' + esc(m.content) + btn + '</div>';
+  }
+
+  /* v1.3.1: 아직 messages에 합치지 않은 추가 지시(큐)를 사용자 말풍선으로 바로 보여 준다 */
+  function pendingSteerHtml(it) {
+    var imgs = '';
+    if (it.images && it.images.length) imgs = '<div class="msg-images">' + it.images.map(function (u) { return '<img src="' + esc(u) + '" alt="첨부 사진">'; }).join('') + '</div>';
+    var vnote = it.videoNote ? '<div class="video-note">🎬 ' + esc(it.videoNote) + '</div>' : '';
+    return '<div class="msg user steer pending" data-steer-pending="1"><div class="user-wrap">' + vnote + imgs +
+      '<div class="bubble"><span class="steer-badge">추가 지시</span>' + esc(it.content).replace(/\n/g, '<br>') + '</div></div></div>';
   }
 
   function messageHtml(m) {
     if (m.role === 'user') {
+      if (m.internal === 'summary') {
+        return '<div class="note auto" data-internal="summary">자동 요약 요청 · ' + esc(m.content) + '</div>';
+      }
       var imgs = '';
       if (m.images && m.images.length) {
         imgs = '<div class="msg-images">' + m.images.map(function (u) { return '<img src="' + esc(u) + '" alt="첨부 사진">'; }).join('') + '</div>';
@@ -1539,7 +1745,8 @@
         imgs = '<div class="msg-images dropped">오래된 첨부 사진' + (m.imagesCount ? ' ' + m.imagesCount + '장' : '') + '은 저장 공간을 위해 생략됐어요</div>';
       }
       var vnote = m.videoNote ? '<div class="video-note">🎬 ' + esc(m.videoNote) + '</div>' : '';
-      return '<div class="msg user" data-mid="' + esc(m.mid || '') + '"><div class="user-wrap">' + vnote + imgs +
+      var steerBadge = m.steer ? '<span class="steer-badge">추가 지시</span>' : '';
+      return '<div class="msg user' + (m.steer ? ' steer' : '') + '" data-mid="' + esc(m.mid || '') + '"><div class="user-wrap">' + vnote + steerBadge + imgs +
         (m.content ? '<div class="bubble">' + esc(m.content).replace(/\n/g, '<br>') + '</div>' : '') + '</div></div>';
     }
     if (m.role === 'assistant') {
@@ -1579,6 +1786,42 @@
     return (s && s.messages) || renderingMessages;
   }
 
+  function isToolStepMsg(m) { return m.role === 'assistant' && m.tool_calls && m.tool_calls.length; }
+
+  /* v1.3.1: 연속된 도구 호출(assistant tool_calls 묶음)을 <details> “작업 기록 (N개)” 한 줄로 접는다.
+     진행 중이거나 커밋 확인 대기 중인 묶음은 펼쳐서 보여 주고, 끝난 묶음은 접어서 AI 답변 말풍선을 눈에 띄게 한다. */
+  function worklogHtml(session, msgs) {
+    var total = 0, running = 0, pendingCount = 0, liveStep = '';
+    var byId = {};
+    (session.messages || []).forEach(function (x) { if (x.role === 'tool') byId[x.tool_call_id] = x; });
+    msgs.forEach(function (m) {
+      m.tool_calls.forEach(function (call) {
+        total++;
+        var name = call.function && call.function.name;
+        var args = safeParse(call.function && call.function.arguments) || {};
+        var target = targetFromArgs(name, args);
+        if (session.pending && session.pending.tool_call_id === call.id) {
+          pendingCount++;
+          liveStep = toolLabel(name) + (target ? ' · ' + target : '') + ' 승인 대기';
+          return;
+        }
+        if (!byId[call.id]) {
+          running++;
+          liveStep = toolLabel(name) + (target ? ' · ' + target : '');
+        }
+      });
+    });
+    var live = running > 0 || pendingCount > 0;
+    var stateTxt = running > 0 ? '진행 중' : (pendingCount > 0 ? '확인 대기' : '완료');
+    var ico = running > 0 ? '⏳' : (pendingCount > 0 ? '✋' : '✓');
+    var html = '<details class="worklog ' + (live ? 'live' : 'done') + '"' + (live ? ' open' : '') + ' data-worklog="' + total + '">' +
+      '<summary class="worklog-summary"><span class="worklog-ico" aria-hidden="true">' + ico + '</span>' +
+      '<span class="worklog-title">작업 기록 (' + total + '개)</span><span class="worklog-state">' + stateTxt + '</span></summary>';
+    if (live && liveStep) html += '<div class="worklog-step">지금 · ' + esc(liveStep) + '…</div>';
+    html += '<div class="worklog-body">' + msgs.map(messageHtml).join('') + '</div></details>';
+    return html;
+  }
+
   function renderMessages() {
     var s = currentSession();
     if (!s) { el.messages.innerHTML = ''; return; }
@@ -1588,10 +1831,21 @@
       if (m.role === 'assistant' && m.tool_calls) m.tool_calls.forEach(function (c) { toolIds[c.id] = true; });
     });
     var html = '';
+    var group = [];
+    function flushGroup() {
+      if (!group.length) return;
+      html += worklogHtml(s, group);
+      group = [];
+    }
     s.messages.forEach(function (m) {
       if (m.role === 'tool') return;
+      if (m.hidden) return;
+      if (isToolStepMsg(m)) { group.push(m); return; }
+      flushGroup();
       html += messageHtml(m);
     });
+    flushGroup();
+    (state.pendingSteer || []).forEach(function (it) { html += pendingSteerHtml(it); });
     el.messages.innerHTML = html;
     el.welcome.hidden = s.messages.length > 0;
     el.statusLine.hidden = !state.statusText;
@@ -1624,6 +1878,8 @@
 
   function renderComposer() {
     var stopping = state.busy || (state.autofix && state.autofix.active);
+    // v1.3.1: 작업 중에는 ■ 중단 옆에 ↑ 추가 지시 버튼을 함께 보여 준다 (입력창은 잠그지 않음)
+    if (el.btnSteer) el.btnSteer.hidden = !state.busy;
     if (stopping) {
       el.btnSend.classList.add('stop');
       el.btnSend.setAttribute('aria-label', '중단');
@@ -1686,6 +1942,15 @@
     el.ghRepoSelect.innerHTML = opts;
   }
 
+  function renderRoundChips() {
+    if (!el.roundChips) return;
+    var cur = roundLimit();
+    var opts = CS.ROUND_OPTIONS || [{ value: 0, label: '무제한' }];
+    el.roundChips.innerHTML = opts.map(function (o) {
+      return '<button type="button" class="chip' + (cur === o.value ? ' on' : '') + '" data-rounds="' + o.value + '">' + esc(o.label) + '</button>';
+    }).join('');
+  }
+
   function renderSettings() {
     var s = state.settings;
     var p = presetNow();
@@ -1715,6 +1980,7 @@
     el.costSession.textContent = fmtUsd(sessionCost(currentSession()));
     if (el.setDailyLimit) el.setDailyLimit.value = String(Number(s.dailyLimitUsd) || 0);
     el.aboutVersion.textContent = 'v' + CS.APP_VERSION;
+    renderRoundChips();
     if (el.setBackupUsage) el.setBackupUsage.checked = state.backupUsage !== false;
   }
 
@@ -2858,6 +3124,7 @@
         veniceNoSystemPrompt: s.veniceNoSystemPrompt !== false,
         veniceMaxTokens: s.veniceMaxTokens,
         dailyLimitUsd: s.dailyLimitUsd,
+        maxRounds: (typeof s.maxRounds === 'number' && isFinite(s.maxRounds) && s.maxRounds >= 0) ? Math.floor(s.maxRounds) : 0,
         autoFix: s.autoFix !== false,
         gh: { repo: s.gh.repo || '', branch: s.gh.branch || '', confirmWrite: !!s.gh.confirmWrite, apiBase: s.gh.apiBase || 'https://api.github.com' }
       },
@@ -2887,7 +3154,7 @@
     return backup;
   }
 
-  var IMPORT_MSG_KEYS = ['role', 'content', 'mid', 'ts', 'tool_calls', 'tool_call_id', 'name', 'meta', 'model', 'usage', 'images', 'imagesCount', 'imagesDropped', 'videoNote', 'aborted', 'error'];
+  var IMPORT_MSG_KEYS = ['role', 'content', 'mid', 'ts', 'tool_calls', 'tool_call_id', 'name', 'meta', 'model', 'usage', 'images', 'imagesCount', 'imagesDropped', 'videoNote', 'aborted', 'error', 'steer', 'internal'];
   function normalizeImportedSessions(list) {
     var out = [];
     var now = Date.now();
@@ -2936,6 +3203,7 @@
     if (typeof s.veniceNoSystemPrompt === 'boolean') cur.veniceNoSystemPrompt = s.veniceNoSystemPrompt;
     if (typeof s.veniceMaxTokens === 'number' && isFinite(s.veniceMaxTokens) && s.veniceMaxTokens > 0) cur.veniceMaxTokens = s.veniceMaxTokens;
     if (typeof s.dailyLimitUsd === 'number' && isFinite(s.dailyLimitUsd) && s.dailyLimitUsd >= 0) cur.dailyLimitUsd = s.dailyLimitUsd;
+    if (typeof s.maxRounds === 'number' && isFinite(s.maxRounds) && s.maxRounds >= 0) cur.maxRounds = Math.floor(s.maxRounds);
     if (typeof s.autoFix === 'boolean') cur.autoFix = s.autoFix;
     if (s.gh && typeof s.gh === 'object') {
       if (typeof s.gh.repo === 'string') cur.gh.repo = s.gh.repo;
@@ -3149,6 +3417,7 @@
       }
       if (t.closest && t.closest('[data-action="confirm-write"]')) { confirmWrite(); return; }
       if (t.closest && t.closest('[data-action="cancel-write"]')) { cancelWrite(); return; }
+      if (t.closest && t.closest('[data-action="continue-rounds"]')) { continueRounds(); return; }
       var tog = t.closest && t.closest('[data-action="toggle-details"]');
       if (tog) {
         var card = tog.closest('.toolcard');
@@ -3179,6 +3448,7 @@
       if (state.busy || (state.autofix && state.autofix.active)) stopGeneration();
       else sendMessage(el.input.value);
     });
+    if (el.btnSteer) el.btnSteer.addEventListener('click', function () { sendMessage(el.input.value); });
     el.btnAttach.addEventListener('click', function () {
       if (state.attachments.length >= CS.MAX_TOTAL_IMAGES) { toast('이미지는 최대 ' + CS.MAX_TOTAL_IMAGES + '장까지 붙일 수 있어요'); return; }
       el.imageInput.value = '';
@@ -3208,6 +3478,16 @@
       state.settings.preset = id;
       saveSettings(); flashSaved();
       renderSettings(); renderTopbar();
+    });
+    if (el.roundChips) el.roundChips.addEventListener('click', function (ev) {
+      var b = ev.target.closest('[data-rounds]');
+      if (!b) return;
+      var v = parseInt(b.getAttribute('data-rounds'), 10);
+      if (!isFinite(v) || v < 0) v = 0;
+      state.settings.maxRounds = v;
+      saveSettings(); flashSaved();
+      renderRoundChips();
+      toast(v === 0 ? '도구 호출 라운드 한도 · 무제한' : '도구 호출 라운드 한도 · ' + v + '라운드');
     });
     el.setBaseUrl.addEventListener('input', function () {
       var v = el.setBaseUrl.value.trim();
@@ -3501,7 +3781,9 @@
           veniceMaxTokens: state.settings.veniceMaxTokens,
           ghRepo: state.settings.gh.repo, confirmWrite: state.settings.gh.confirmWrite, sessionCount: state.sessions.length,
           attachments: state.attachments.length, autofixActive: !!(state.autofix && state.autofix.active), autofixCycle: state.autofix ? state.autofix.cycle : 0,
-          todayUsd: state.usage.todayUsd, totalUsd: state.usage.totalUsd, sessionUsd: sessionCost(s), dailyLimitUsd: state.settings.dailyLimitUsd, sessionRepo: s ? (s.repo || '') : '' };
+          todayUsd: state.usage.todayUsd, totalUsd: state.usage.totalUsd, sessionUsd: sessionCost(s), dailyLimitUsd: state.settings.dailyLimitUsd, sessionRepo: s ? (s.repo || '') : '',
+          maxRounds: roundLimit(), pendingSteer: state.pendingSteer.length, turnRound: state.turnRound, turnHadTools: !!state.turnHadTools,
+          summaryNudged: !!state.summaryNudged, readNudge: !!(state.turnCache && state.turnCache.nudgeActive), dupDetected: !!(state.turnCache && state.turnCache.dupDetected) };
       }
     };
   }

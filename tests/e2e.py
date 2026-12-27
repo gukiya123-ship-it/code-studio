@@ -7,7 +7,7 @@
 - 스트리밍 채팅 · 코드블록 복사 · 히스토리 저장/복원
 - 에이전트 tool loop (저장소 목록→파일 읽기→커밋 확인→워크플로→Actions 로그)
 - 커밋 전 확인 ON/OFF, 승인/취소, 비밀값 커밋 차단
-- 8라운드 한도, 중간 중단 버튼
+- 라운드 한도(기본 무제한 · 유한 8/계속하기), 중간 중단 버튼, 작업 중 추가 지시(스티어링)
 - GitHub 시트 직접 버튼(파일 보기/편집 커밋, Actions 로그)
 - localStorage 외 비밀값 유출 없음
 - PWA 서비스 워커 캐시 · 오프라인 · 업데이트 버전 시트
@@ -119,6 +119,28 @@ def wait_text(page, text, timeout=20000):
     page.wait_for_function("(t) => document.querySelector('#messages').innerText.includes(t)", arg=text, timeout=timeout)
 
 
+def expand_worklogs(page):
+    """접힌 '작업 기록 (N개)' details를 모두 펼친다 (도구 카드 확인용)"""
+    page.evaluate("() => document.querySelectorAll('#messages details.worklog').forEach(d => { d.open = true; })")
+
+
+def placeholder_metrics(page):
+    return page.evaluate("""() => {
+      const t = document.getElementById('input');
+      const cs = getComputedStyle(t);
+      const pcs = getComputedStyle(t, '::placeholder');
+      const c = document.createElement('canvas').getContext('2d');
+      c.font = (pcs.fontStyle || 'normal') + ' ' + (pcs.fontWeight || '400') + ' ' + pcs.fontSize + ' ' + pcs.fontFamily;
+      const tw = c.measureText(t.placeholder || '').width;
+      const cw = t.clientWidth - parseFloat(cs.paddingLeft || 0) - parseFloat(cs.paddingRight || 0);
+      const lh = parseFloat(cs.lineHeight) || (parseFloat(cs.fontSize) * 1.4);
+      const pt = parseFloat(cs.paddingTop || 0), pb = parseFloat(cs.paddingBottom || 0);
+      const inner = t.scrollHeight - pt - pb;
+      return { ph: t.placeholder, textW: Math.round(tw * 10) / 10, contentW: cw, height: Math.round(t.getBoundingClientRect().height * 10) / 10,
+               lineH: lh, pt, pb, inner, rows: Math.round(inner / lh) };
+    }""")
+
+
 def overflow_report(page):
     return page.evaluate("""() => {
       const vw = window.innerWidth;
@@ -202,6 +224,10 @@ def main():
         check('Venice 기본 프리셋', page.inner_text('#presetLabel') == 'Venice')
         check('Venice 기본 모델', page.inner_text('#modelLabel') == 'deepseek-v4-1-flash-1214-unrestricted')
         check('빈 화면 인사말 보임', page.is_visible('#welcome'))
+        st0 = page.evaluate("() => window.CS_APP.getState()")
+        check('v1.3.1 기본 라운드 한도 = 무제한(0)', st0['maxRounds'] == 0, json.dumps(st0, ensure_ascii=False)[:200])
+        pm0 = placeholder_metrics(page)
+        check('플레이스홀더 "요청을 입력하세요" 한 줄 표시(넘침 0)', pm0['ph'] == '요청을 입력하세요' and pm0['textW'] <= pm0['contentW'] - 0.5 and pm0['rows'] == 1 and pm0['height'] <= pm0['lineH'] + pm0['pt'] + pm0['pb'] + 2, json.dumps(pm0, ensure_ascii=False))
         check_layout(page, '빈 화면')
         page.screenshot(path=os.path.join(ART, 'test-01-empty.png'))
 
@@ -211,7 +237,7 @@ def main():
           const keys = await caches.keys();
           return { scope: reg.scope, active: !!(reg.active), keys };
         }""")
-        check('서비스 워커 활성화 + 캐시 code-studio-v1.3.0', sw_ready['active'] and 'code-studio-v1.3.0' in sw_ready['keys'], json.dumps(sw_ready))
+        check('서비스 워커 활성화 + 캐시 code-studio-v1.3.1', sw_ready['active'] and 'code-studio-v1.3.1' in sw_ready['keys'], json.dumps(sw_ready))
         sw_fetch = page.evaluate("""async () => {
           const r = await fetch('./sw.js'); const m = await fetch('./manifest.webmanifest');
           const mj = await m.json();
@@ -232,6 +258,8 @@ def main():
         chip_text = page.inner_text('#modelChips')
         check('Venice 칩 배지(Auto 자동 전환 · 기본 1순위 · 추천 2순위)', '자동 전환' in chip_text and '기본 1순위' in chip_text and '추천 2순위' in chip_text, chip_text)
         check('Venice 기본 모델 선택됨', page.input_value('#setModel') == 'deepseek-v4-1-flash-1214-unrestricted')
+        rc_txt = page.locator('#roundChips .chip').all_inner_texts()
+        check('설정: 라운드 한도 칩(무제한·8·15·25·50) · 기본 무제한 선택', rc_txt == ['무제한', '8라운드', '15라운드', '25라운드', '50라운드'] and page.locator('#roundChips .chip.on').inner_text() == '무제한', str(rc_txt))
         check('커밋 전 확인 기본 ON', page.is_checked('#setConfirmWrite'))
         check('Venice 옵션 표시 · 기본 시스템 프롬프트 끄기 ON', page.is_visible('#veniceOpts') and page.is_checked('#setVeniceNoSys') and page.input_value('#setVeniceMaxTokens') == '16384')
         tok = page.evaluate("""() => { const a = document.getElementById('tokenIssueLink'); const box = a.parentElement;
@@ -400,6 +428,9 @@ def main():
                   json.dumps({k: put0[k] for k in ('sha', 'branch', 'message', 'auth')}))
             decoded = b64.b64decode(put0['content_b64']).decode('utf-8')
             check('커밋 내용 UTF-8 일치', decoded == M.FILES['README.md'], repr(decoded))
+        wl4 = page.locator('#messages details.worklog')
+        check('연속 도구 호출 5개 → “작업 기록 (5개)” 한 줄로 접힘', wl4.count() == 1 and '작업 기록 (5개)' in wl4.first.locator('summary').inner_text() and page.evaluate("() => !document.querySelector('#messages details.worklog').open"), wl4.first.locator('summary').inner_text() if wl4.count() else 'none')
+        expand_worklogs(page)
         tool_msgs = page.locator('.msg.assistant:has(.toolcard)')
         check('도구 메시지 5개(도구 카드 5개)', tool_msgs.count() == 5 and page.locator('#messages .toolcard').count() == 5, f'{tool_msgs.count()} / {page.locator("#messages .toolcard").count()}')
         check('도구 카드 모두 완료', page.locator('#messages .toolcard.ok').count() == 5)
@@ -428,6 +459,7 @@ def main():
         send(page, 'AGENT: leak key')
         wait_text(page, '비밀키가 든 파일은 커밋이 막혔어요', timeout=15000)
         wait_idle(page)
+        expand_worklogs(page)
         check('sk-… 패턴 차단: 승인 카드 없음 + blocked 카드', page.locator('.toolcard.blocked').count() == 1 and page.locator('.pending-box').count() == 0)
         check('차단 시 PUT 없음(leak.txt)', not any(r['method'] == 'PUT' for r in log()['gh']))
         check('차단 카드 문구', '비밀값' in page.locator('.toolcard.blocked').inner_text(), page.locator('.toolcard.blocked').inner_text()[:200])
@@ -436,6 +468,7 @@ def main():
         send(page, 'AGENT: leak stored')
         wait_text(page, '저장된 키가 든 파일은 커밋이 막혔어요', timeout=15000)
         wait_idle(page)
+        expand_worklogs(page)
         check('저장된 API 키 포함 시 차단', page.locator('.toolcard.blocked').count() == 2 and not any(r['method'] == 'PUT' for r in log()['gh']))
         blocked_txt = page.locator('.toolcard.blocked').last.inner_text()
         check('저장된 API 키가 화면 텍스트에 노출되지 않음', API_KEY not in blocked_txt, blocked_txt[:200])
@@ -469,6 +502,7 @@ def main():
         page.click('[data-action="cancel-write"]')
         wait_text(page, '커밋을 취소했어요', timeout=15000)
         wait_idle(page)
+        expand_worklogs(page)
         check('취소 시 PUT 없음', not any(r['method'] == 'PUT' for r in log()['gh']))
         check('취소 카드 문구', '취소' in page.locator('.toolcard').last.inner_text(), page.locator('.toolcard').last.inner_text()[:200])
 
@@ -481,6 +515,7 @@ def main():
         page.click('[data-action="confirm-write"]')
         wait_text(page, '두 파일 모두 처리했어요', timeout=15000)
         wait_idle(page)
+        expand_worklogs(page)
         puts = [r for r in log()['gh'] if r['method'] == 'PUT']
         check('연속 승인 2건 커밋', len(puts) == 2 and puts[0]['path'].endswith('first.txt') and puts[1]['path'].endswith('second.txt'), json.dumps([p['path'] for p in puts]))
 
@@ -496,13 +531,27 @@ def main():
         t2 = page.locator('.msg.assistant').last.inner_text()
         check('중단 즉시 멈춤 + 부분 응답 유지', '느린 응답 조각' in t1 and t1 == t2 and '중단됨' in t1, t1[-80:])
 
-        # ───────────────── 9. 8라운드 한도
-        print('[9] 8라운드 한도')
+        # ───────────────── 9. 유한 라운드 한도(8 선택) + 계속하기
+        print('[9] 유한 라운드 한도(8) · 계속하기')
+        page.click('#btnSettings'); page.wait_for_selector('#settingsOverlay.open')
+        page.click('#roundChips [data-rounds="8"]')
+        check('라운드 한도 8 선택 → 설정 저장 · 칩 활성', page.evaluate("() => JSON.parse(localStorage.getItem('codeStudio.settings.v1')).maxRounds") == 8 and page.locator('#roundChips .chip.on').inner_text() == '8라운드')
+        page.click('#settingsOverlay .sheet-foot [data-close="settings"]'); page.wait_for_selector('#settingsOverlay', state='hidden')
         reset_log()
         send(page, 'loop forever')
         wait_text(page, '8라운드 한도에 도달', timeout=25000)
         wait_idle(page)
-        check('에이전트 최대 8라운드 제한', len(log()['llm']) == 8, str(len(log()['llm'])))
+        check('유한 한도 8 선택 시: LLM 8회 호출 후 멈춤', len(log()['llm']) == 8, str(len(log()['llm'])))
+        check('한도 안내 노트에 계속하기 버튼 표시', page.locator('#messages .note-btn').count() == 1 and page.is_visible('[data-action="continue-rounds"]') and '계속하기' in page.inner_text('[data-action="continue-rounds"]'))
+        page.click('[data-action="continue-rounds"]')
+        page.wait_for_function("() => document.querySelectorAll('#messages .note-btn').length === 2", timeout=25000)
+        wait_idle(page)
+        check('계속하기 → 이어서 8라운드 더 진행 (누적 LLM 16회)', len(log()['llm']) == 16, str(len(log()['llm'])))
+        check('첫 안내 노트의 계속하기 버튼은 비활성화', page.locator('#messages .note-btn').first.is_disabled())
+        page.click('#btnSettings'); page.wait_for_selector('#settingsOverlay.open')
+        page.click('#roundChips [data-rounds="0"]')
+        check('라운드 한도 무제한 복귀 저장', page.evaluate("() => JSON.parse(localStorage.getItem('codeStudio.settings.v1')).maxRounds") == 0 and page.locator('#roundChips .chip.on').inner_text() == '무제한')
+        page.click('#settingsOverlay .sheet-foot [data-close="settings"]'); page.wait_for_selector('#settingsOverlay', state='hidden')
 
         # ───────────────── 10. 히스토리 · 새 대화 · 새로고침 복원
         print('[10] 히스토리 · 새 대화')
@@ -601,8 +650,8 @@ def main():
         page.wait_for_selector('#settingsOverlay.open')
         page.click('#btnCheckUpdate')
         page.wait_for_function("() => document.querySelector('#updateStatus').textContent.includes('최신 버전')", timeout=8000)
-        check('업데이트 확인 → 최신 버전 안내', 'v1.3.0' in page.inner_text('#updateStatus'), page.inner_text('#updateStatus'))
-        check('정보 섹션 버전', page.inner_text('#aboutVersion') == 'v1.3.0')
+        check('업데이트 확인 → 최신 버전 안내', 'v1.3.1' in page.inner_text('#updateStatus'), page.inner_text('#updateStatus'))
+        check('정보 섹션 버전', page.inner_text('#aboutVersion') == 'v1.3.1')
         page.click('#settingsOverlay .sheet-foot [data-close="settings"]')
 
         # ───────────────── 13. 오프라인 캐시
@@ -887,7 +936,7 @@ def main():
         check('히스토리 “이 저장소” 필터 동작', repo_items >= 1 and all_items >= repo_items)
         check_layout(page, '프로젝트 메모 · 히스토리')
         page.click('#historyOverlay .drawer-head [data-close="history"]'); page.wait_for_selector('#historyOverlay', state='hidden')
-        no_secret_leak(page, 'v1.3.0 최종', allow_sessions=False)
+        no_secret_leak(page, 'v1.3.1 최종', allow_sessions=False)
 
         # ───────────────── 21. Venice 이미지 생성 · 편집 (Private 모델) ─────────────────
         print('[21] Venice 이미지 생성 · 편집 (Private 모델)')
@@ -1040,23 +1089,23 @@ def main():
             page.screenshot(path=os.path.join(ART, 'test-14-video-chat.png'))
             check_layout(page, '영상 프레임 채팅')
 
-        # ═════════════════ v1.3.0 신규 기능 ═════════════════
+        # ═════════════════ v1.3.1 신규 기능 ═════════════════
         import re as _re
         import base64 as _b64p
-        # ───────────────── 26. v1.3.0 버전 표기 통일 ─────────────────
-        print('[26] v1.3.0 버전 표기')
-        check('앱 버전 1.3.0', page.evaluate("() => window.CS_APP.version") == '1.3.0', str(page.evaluate("() => window.CS_APP.version")))
-        check('하단바 버전 v1.3.0', 'v1.3.0' in page.inner_text('#composerFoot'), page.inner_text('#composerFoot'))
+        # ───────────────── 26. v1.3.1 버전 표기 통일 ─────────────────
+        print('[26] v1.3.1 버전 표기')
+        check('앱 버전 1.3.1', page.evaluate("() => window.CS_APP.version") == '1.3.1', str(page.evaluate("() => window.CS_APP.version")))
+        check('하단바 버전 v1.3.1', 'v1.3.1' in page.inner_text('#composerFoot'), page.inner_text('#composerFoot'))
         ver = page.evaluate("""async () => {
           const files = ['sw.js', 'index.html', 'app.js', 'presets.js', 'templates.js', 'styles.css', 'github.js'];
           const out = {};
-          for (const f of files) { const r = await fetch('./' + f + '?v=1.3.0'); out[f] = { status: r.status, text: await r.text() }; }
+          for (const f of files) { const r = await fetch('./' + f + '?v=1.3.1'); out[f] = { status: r.status, text: await r.text() }; }
           return out;
         }""")
-        check('sw.js v1.3.0 · cache code-studio-v1.3.0 · templates.js 캐시', "const VERSION = 'v1.3.0'" in ver['sw.js']['text'] and "const CACHE = 'code-studio-' + VERSION" in ver['sw.js']['text'] and "templates.js?v=1.3.0" in ver['sw.js']['text'] and "app.js?v=1.3.0" in ver['sw.js']['text'], ver['sw.js']['text'][:120])
-        check('index.html ?v=1.3.0 + templates.js 로드', all(('?v=1.3.0' in ver['index.html']['text']) for _ in [0]) and 'styles.css?v=1.3.0' in ver['index.html']['text'] and 'templates.js?v=1.3.0' in ver['index.html']['text'] and 'v1.3.0' in ver['index.html']['text'])
-        check('app.js 헤더 v1.3.0 · presets.js APP_VERSION 1.3.0', ver['app.js']['text'].startswith('/* Code Studio v1.3.0') and "var APP_VERSION = '1.3.0'" in ver['presets.js']['text'])
-        check('templates.js v1.3.0 템플릿(CS.templates · build-apk-drive.yml)', 'CS.templates' in ver['templates.js']['text'] and 'build-apk-drive.yml' in ver['templates.js']['text'] and 'skipWaiting' in ver['templates.js']['text'])
+        check('sw.js v1.3.1 · cache code-studio-v1.3.1 · templates.js 캐시', "const VERSION = 'v1.3.1'" in ver['sw.js']['text'] and "const CACHE = 'code-studio-' + VERSION" in ver['sw.js']['text'] and "templates.js?v=1.3.1" in ver['sw.js']['text'] and "app.js?v=1.3.1" in ver['sw.js']['text'], ver['sw.js']['text'][:120])
+        check('index.html ?v=1.3.1 + templates.js 로드', all(('?v=1.3.1' in ver['index.html']['text']) for _ in [0]) and 'styles.css?v=1.3.1' in ver['index.html']['text'] and 'templates.js?v=1.3.1' in ver['index.html']['text'] and 'v1.3.1' in ver['index.html']['text'])
+        check('app.js 헤더 v1.3.1 · presets.js APP_VERSION 1.3.1', ver['app.js']['text'].startswith('/* Code Studio v1.3.1') and "var APP_VERSION = '1.3.1'" in ver['presets.js']['text'])
+        check('templates.js v1.3.1 템플릿(CS.templates · build-apk-drive.yml)', 'CS.templates' in ver['templates.js']['text'] and 'build-apk-drive.yml' in ver['templates.js']['text'] and 'skipWaiting' in ver['templates.js']['text'])
 
         # ───────────────── 27. 백업 내보내기 / 불러오기 (키·PAT 제외) ─────────────────
         print('[27] 백업 · 복원 (JSON · 키·PAT 제외)')
@@ -1115,7 +1164,7 @@ def main():
         # 악성(변조) 백업: apiKeys/pat을 넣어도 무시하고 기존 키 보존
         evil_pat = 'gh' + 'p_' + ('EvilElem' * 5)
         evil = {
-            'kind': 'code-studio-backup', 'app': 'Code Studio', 'version': '1.3.0', 'exportedAt': '2026-12-27T00:00:00Z',
+            'kind': 'code-studio-backup', 'app': 'Code Studio', 'version': '1.3.1', 'exportedAt': '2026-12-27T00:00:00Z',
             'settings': {'preset': 'custom', 'models': {'custom': 'mock-agent'}, 'systemPrompt': 'evil prompt',
                          'apiKeys': {'custom': 'EVIL-CUSTOM-KEY-123456', 'venice': 'EVIL-VENICE-KEY-123456'},
                          'gh': {'repo': REPO, 'pat': evil_pat, 'confirmWrite': True}},
@@ -1163,6 +1212,7 @@ def main():
         check('부분 수정 PUT 1회 · README.md · 메시지', len(puts) == 1 and puts[0]['path'].endswith('/contents/README.md') and puts[0]['message'] == 'docs: patch readme', json.dumps([{k: puts[0][k] for k in ('path', 'message')}] if puts else []))
         dec = _b64p.b64decode(puts[0]['content_b64']).decode('utf-8') if puts else ''
         check('부분 수정: old_text만 바뀌고 나머지 줄 그대로', dec == '# Demo\n\nPatched hello from code-studio!\n', repr(dec))
+        expand_worklogs(page)
         cards = page.locator('#messages .toolcard.ok')
         check('부분 수정 카드 완료 · 요약 (+1 −1)', cards.count() == 1 and '부분 수정 커밋' in cards.last.inner_text() and '(+1 −1)' in cards.last.inner_text(), cards.last.inner_text()[:200])
         cards.last.locator('[data-action="toggle-details"]').click()
@@ -1171,16 +1221,16 @@ def main():
         no_secret_leak(page, 'patch_file 뒤')
         reset_log()
         send(page, 'AGENT: patch missing')
-        wait_text(page, '찾지 못했다고 알려 줬어요', timeout=15000); wait_idle(page)
+        wait_text(page, '찾지 못했다고 알려 줬어요', timeout=15000); wait_idle(page); expand_worklogs(page)
         check('old_text 없음 → 오류 카드 · 승인 카드 없음 · PUT 없음', page.locator('#messages .toolcard.err').count() == 1 and page.locator('.pending-box').count() == 0 and not any(r['method'] == 'PUT' for r in log()['gh']))
         check('오류 카드 문구(찾지 못함)', '찾지 못했' in page.locator('#messages .toolcard.err').last.inner_text(), page.locator('#messages .toolcard.err').last.inner_text()[:200])
         reset_log()
         send(page, 'AGENT: patch dup')
-        wait_text(page, '여러 곳이라 막혔다고 알려 줬어요', timeout=15000); wait_idle(page)
+        wait_text(page, '여러 곳이라 막혔다고 알려 줬어요', timeout=15000); wait_idle(page); expand_worklogs(page)
         check('old_text 여러 곳 → 오류 카드(여러 곳) · PUT 없음', page.locator('#messages .toolcard.err').count() == 2 and '여러 곳' in page.locator('#messages .toolcard.err').last.inner_text() and not any(r['method'] == 'PUT' for r in log()['gh']), page.locator('#messages .toolcard.err').last.inner_text()[:200])
         reset_log()
         send(page, 'AGENT: patch secret')
-        wait_text(page, '비밀값이 바뀐 내용에 들어 있어 부분 수정 커밋을 막았어요', timeout=15000); wait_idle(page)
+        wait_text(page, '비밀값이 바뀐 내용에 들어 있어 부분 수정 커밋을 막았어요', timeout=15000); wait_idle(page); expand_worklogs(page)
         check('patch_file 새 내용에 비밀값 → 커밋 차단 · PUT 없음', page.locator('#messages .toolcard.blocked').count() == 1 and not any(r['method'] == 'PUT' for r in log()['gh']) and '비밀값' in page.locator('#messages .toolcard.blocked').last.inner_text(), page.locator('#messages .toolcard.blocked').last.inner_text()[:200])
         page.click('#btnSettings'); page.wait_for_selector('#settingsOverlay.open')
         page.uncheck('#setConfirmWrite')
@@ -1200,6 +1250,7 @@ def main():
         reset_log()
         send(page, 'AGENT: search range')
         wait_text(page, '검색과 줄 범위 읽기 완료', timeout=20000); wait_idle(page)
+        expand_worklogs(page)
         gl = log()['gh']
         check('search_repo: git tree 재귀 조회 + 파일 내용 읽기', any(r['method'] == 'GET' and '/git/trees/' in r['path'] for r in gl) and any('/contents/src/app.js' in r['path'] for r in gl), str([r['path'] for r in gl])[:300])
         ok_cards = page.locator('#messages .toolcard.ok')
@@ -1218,7 +1269,7 @@ def main():
         check('도구 결과가 모델에 되돌아감(3회 호출 · tool 결과 2개 ok)', len(llm) == 3 and len(tool_roles) == 2 and all('"ok":true' in (m.get('content') or '') for m in tool_roles), f'{len(llm)} / {len(tool_roles)}')
         reset_log()
         send(page, 'AGENT: range big')
-        wait_text(page, '줄 범위가 너무 커서 막혔다고 알려 줬어요', timeout=15000); wait_idle(page)
+        wait_text(page, '줄 범위가 너무 커서 막혔다고 알려 줬어요', timeout=15000); wait_idle(page); expand_worklogs(page)
         check('400줄 초과 줄 범위 요청 → 오류 카드', '최대 400줄' in page.locator('#messages .toolcard.err').last.inner_text(), page.locator('#messages .toolcard.err').last.inner_text()[:200])
 
         # ───────────────── 30. 새 앱 만들기(PWA) · Pages · 미리보기 ─────────────────
@@ -1420,7 +1471,250 @@ def main():
         tst = page.evaluate("() => document.getElementById('toast').hidden ? '' : document.getElementById('toast').textContent")
         check('미지원 브라우저 → 깔끔한 안내 토스트', '지원하지 않' in tst and not page.evaluate("() => document.getElementById('btnMic').classList.contains('listening')"), tst)
         page.wait_for_timeout(2300)
-        no_secret_leak(page, 'v1.3.0 기능 전부 뒤')
+        no_secret_leak(page, 'v1.3.1 기능 전부 뒤')
+
+        # ═════════════════ v1.3.1 신규 기능 ═════════════════
+        print('[34] v1.3.1: 무제한 라운드 · 추가 지시 · 작업 기록 접기 · 답변 가드 · 안티 루프 · patch 보강')
+
+        # ── 34-1. 기본 시스템 프롬프트 보강 + 기존 저장 프롬프트 보존
+        page.click('#btnSettings'); page.wait_for_selector('#settingsOverlay.open')
+        page.click('#btnResetPrompt')
+        prompt_txt = page.input_value('#setSystemPrompt')
+        check('기본 시스템 프롬프트: 도구 호출 전 한국어 1줄 먼저 말하기 규칙', '먼저 말해' in prompt_txt and '한국어 1줄' in prompt_txt, prompt_txt[:200])
+        check('기본 시스템 프롬프트: 최종 답변 ① ② ③ 요약 강제(말 없이 끝내지 마)', '최종 한국어 답변' in prompt_txt and '①' in prompt_txt and '②' in prompt_txt and '③' in prompt_txt and '말 없이 끝내지 마' in prompt_txt)
+        check('기본 시스템 프롬프트: 같은 파일 재탐색 금지 규칙', '다시 읽지 마' in prompt_txt)
+        page.click('#settingsOverlay .sheet-foot [data-close="settings"]'); page.wait_for_selector('#settingsOverlay', state='hidden')
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log(); send(page, 'hello stream'); wait_text(page, '스트리밍 응답이야'); wait_idle(page)
+        sys_req = log()['llm'][-1]
+        sys_all = sys_req['system'] + '\n' + sys_req.get('system_tail', '')
+        check('LLM 요청 시스템 메시지에 보강된 기본 프롬프트 전달', '최종 한국어 답변' in sys_all and '다시 읽지 마' in sys_all and 'GitHub 저장소를 직접 읽고 고치는 코딩 에이전트' in sys_all)
+
+        # 기존 사용자 저장 프롬프트는 덮어쓰지 않음 + maxRounds 필드 없는 예전 설정 → 무제한
+        old_prompt = '내가 예전에 저장해 둔 커스텀 프롬프트야.'
+        page.evaluate("""(p) => {
+          const orig = Storage.prototype.setItem;
+          const s = JSON.parse(localStorage.getItem('codeStudio.settings.v1'));
+          delete s.maxRounds; s.systemPrompt = p;
+          orig.call(localStorage, 'codeStudio.settings.v1', JSON.stringify(s));
+          // 새로고침 때 beforeunload가 메모리 상태로 덮어쓰지 않게 이 페이지에서만 차단
+          Storage.prototype.setItem = function (k, v) { if (k === 'codeStudio.settings.v1') return; return orig.call(this, k, v); };
+        }""", old_prompt)
+        page.reload(wait_until='load'); page.wait_for_selector('#messages')
+        st_old = page.evaluate("() => window.CS_APP.getState()")
+        check('maxRounds 필드 없는 기존 설정 → 무제한(0)으로 자동 간주', st_old['maxRounds'] == 0, json.dumps(st_old, ensure_ascii=False)[:200])
+        page.click('#btnSettings'); page.wait_for_selector('#settingsOverlay.open')
+        check('저장된 사용자 시스템 프롬프트는 강제로 덮어쓰지 않음', page.input_value('#setSystemPrompt') == old_prompt, page.input_value('#setSystemPrompt')[:80])
+        check('maxRounds 없는 설정 → 칩도 무제한', page.locator('#roundChips .chip.on').inner_text() == '무제한')
+        page.click('#settingsOverlay .sheet-foot [data-close="settings"]'); page.wait_for_selector('#settingsOverlay', state='hidden')
+        reset_log(); send(page, 'hello stream'); wait_text(page, '스트리밍 응답이야'); wait_idle(page)
+        sys_old = log()['llm'][-1]
+        sys_old_all = sys_old['system'] + '\n' + sys_old.get('system_tail', '')
+        check('기존 저장 프롬프트 그대로 LLM 전달(새 기본값으로 안 바뀜)', old_prompt in sys_old_all and '최종 한국어 답변' not in sys_old_all)
+        page.click('#btnSettings'); page.wait_for_selector('#settingsOverlay.open')
+        page.click('#btnResetPrompt')
+        page.click('#settingsOverlay .sheet-foot [data-close="settings"]'); page.wait_for_selector('#settingsOverlay', state='hidden')
+
+        # ── 34-2. 무제한 기본: 10라운드 연속 도구 호출 완주 + 작업 기록 접기
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log()
+        send(page, 'AGENT: ten rounds')
+        wait_text(page, '10라운드 연속 도구 호출을 끝까지 마쳤어요', timeout=30000)
+        wait_idle(page)
+        check('무제한(기본): 10라운드 연속 도구 호출 완주 (LLM 10회 · 한도 안내 없음)', len(log()['llm']) == 10 and '한도에 도달' not in page.inner_text('#messages'), str(len(log()['llm'])))
+        check('10라운드 도구 카드 9개 모두 완료 · 승인 카드 없음', page.locator('#messages .toolcard.ok').count() == 9 and page.locator('.pending-box').count() == 0, str(page.locator('#messages .toolcard.ok').count()))
+        wl10 = page.locator('#messages details.worklog')
+        check('완료된 연속 도구 호출 9개 → “작업 기록 (9개)” 한 줄로 자동 접힘', wl10.count() == 1 and '작업 기록 (9개)' in wl10.first.locator('summary').inner_text() and page.evaluate("() => !document.querySelector('#messages details.worklog').open"), wl10.first.locator('summary').inner_text() if wl10.count() else 'none')
+        check('접힌 상태에서도 최종 답변 말풍선은 바로 보임', page.locator('.msg.assistant').last.is_visible() and '10라운드 연속 도구 호출을 끝까지 마쳤어요' in page.locator('.msg.assistant').last.inner_text())
+        page.screenshot(path=os.path.join(ART, 'test-18-worklog-collapsed.png'))
+        wl10.first.locator('summary').click()
+        check('작업 기록 토글 → 펼치면 도구 카드 9개 전부 확인', page.evaluate("() => document.querySelector('#messages details.worklog').open") and page.locator('#messages details.worklog .toolcard').count() == 9)
+        page.screenshot(path=os.path.join(ART, 'test-18-worklog-expanded.png'))
+        check_layout(page, '작업 기록 접기')
+
+        # ── 34-3. 작업 중 추가 지시(스티어링) — 도구 라운드 중 전송 → 다음 라운드에 반영
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log()
+        send(page, 'AGENT: steer slow')
+        page.wait_for_function("() => window.CS_APP.getState().busy && document.querySelector('#btnSend.stop') && document.querySelector('#btnSteer') && !document.querySelector('#btnSteer').hidden", timeout=8000)
+        check('작업 중 입력창 안 잠김 · ■ 중단 옆 ↑ 추가 지시 버튼 함께 표시', page.is_enabled('#input') and page.is_visible('#btnSteer') and page.locator('#btnSend.stop').count() == 1)
+        pm_busy = placeholder_metrics(page)
+        check('작업 중(버튼 2개)에도 플레이스홀더 한 줄 유지', pm_busy['textW'] <= pm_busy['contentW'] - 0.5 and pm_busy['rows'] == 1, json.dumps(pm_busy, ensure_ascii=False))
+        check('진행 중 단계 1줄 표시(#statusLine “응답 작성 중…”)', page.is_visible('#statusLine') and '작성 중' in page.inner_text('#statusLine'), page.inner_text('#statusLine'))
+        page.fill('#input', '지금 바로 README.md를 읽어서 요약해 줘')
+        page.press('#input', 'Enter')
+        page.wait_for_function("() => window.CS_APP.getState().pendingSteer === 1 && document.querySelectorAll('#messages .msg.user.steer').length === 1", timeout=5000)
+        steer_txt = page.locator('#messages .msg.user.steer').inner_text()
+        check('추가 지시 → 작업 중에도 사용자 말풍선 바로 표시(추가 지시 배지)', '지금 바로 README.md를 읽어서 요약해 줘' in steer_txt and '추가 지시' in steer_txt, steer_txt[:120])
+        check('추가 지시 전송 후 입력창 비움 · 큐에 적재', page.input_value('#input') == '' and page.evaluate("() => window.CS_APP.getState().pendingSteer") == 1)
+        wait_text(page, '추가 지시 반영 완료', timeout=15000)
+        wait_idle(page)
+        llm_s = log()['llm']
+        steer_idx = -1
+        for i, r in enumerate(llm_s):
+            last_m = r['messages'][-1] if r['messages'] else {}
+            if last_m.get('role') == 'user' and '지금 바로 README.md를 읽어서 요약해 줘' in (last_m.get('content') or ''):
+                steer_idx = i
+                break
+        check('추가 지시가 다음 라운드 API 요청의 마지막 user 메시지로 반영 (총 3회 호출)', steer_idx >= 1 and len(llm_s) == 3, f'idx={steer_idx} calls={len(llm_s)}')
+        if steer_idx >= 1:
+            roles_s = [m['role'] for m in llm_s[steer_idx]['messages']]
+            check('반영 순서: 도구 결과(tool) 뒤에 추가 지시(user) — tool_calls 사이에 끼지 않음', roles_s[-2] == 'tool' and roles_s[-1] == 'user', str(roles_s[-6:]))
+            check('추가 지시 뒤 실제 도구 호출(gh_read_file)로 반영', len(llm_s) == 3 and any(m['role'] == 'assistant' and 'gh_read_file' in (m.get('tool_calls') or []) for m in llm_s[2]['messages']))
+        check('반영 후 큐 비움 · 합쳐진 말풍선 1개 유지(대기 표시 사라짐)', page.evaluate("() => window.CS_APP.getState().pendingSteer") == 0 and page.locator('#messages .msg.user.steer').count() == 1 and page.locator('#messages .msg.user.steer.pending').count() == 0)
+        check('최종 답변에 지시 반영 결과 표시', '추가 지시 반영 완료' in page.locator('.msg.assistant').last.inner_text())
+        page.screenshot(path=os.path.join(ART, 'test-19-steer.png'))
+        check_layout(page, '추가 지시 반영')
+
+        # ── 34-4. 마지막 라운드(finish_reason stop) 직전 추가 지시 → 끊지 않고 다음 라운드로 이어서 처리
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log()
+        send(page, 'AGENT: steer final')
+        page.wait_for_function("() => document.querySelector('#messages').innerText.includes('지금 마무리하려던 최종 답변입니다')", timeout=12000)
+        check('마무리 응답 스트리밍 중에도 busy 유지', page.evaluate("() => window.CS_APP.getState().busy") is True)
+        page.fill('#input', '추가로 src/app.js도 확인해 줘')
+        page.press('#input', 'Enter')
+        page.wait_for_function("() => window.CS_APP.getState().pendingSteer === 1", timeout=4000)
+        wait_text(page, '추가 지시까지 확인해서 마무리했어요', timeout=15000)
+        wait_idle(page)
+        llm_f = log()['llm']
+        check('stop 직전 추가 지시 → 끊지 않고 연속 4라운드 처리', len(llm_f) == 4, str(len(llm_f)))
+        if len(llm_f) >= 4:
+            last3f = llm_f[2]['messages'][-1] if llm_f[2]['messages'] else {}
+            check('이어서 돈 라운드의 마지막 user 메시지 = 추가 지시', last3f.get('role') == 'user' and '추가로 src/app.js도 확인해 줘' in (last3f.get('content') or ''), json.dumps(last3f, ensure_ascii=False)[:160])
+            check('이어서 돈 라운드가 실제 도구(gh_read_file src/app.js) 호출', any(m['role'] == 'assistant' and 'gh_read_file' in (m.get('tool_calls') or []) for m in llm_f[3]['messages']))
+        check('최종 답변에 이어서 처리한 결과 표시', '추가 지시까지 확인해서 마무리했어요' in page.locator('.msg.assistant').last.inner_text())
+        check('추가 지시 말풍선은 대화에 1개만(중복 없음)', page.locator('#messages .msg.user.steer').count() == 1)
+
+        # ── 34-5. ■ 중단 → 큐·실행 함께 정지
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        send(page, 'slow stream')
+        page.wait_for_function("() => document.querySelector('#messages').innerText.includes('느린 응답 조각')", timeout=8000)
+        page.fill('#input', '중단될 추가 지시')
+        page.press('#input', 'Enter')
+        page.wait_for_function("() => window.CS_APP.getState().pendingSteer === 1", timeout=4000)
+        check('중단 전 큐에 추가 지시 1개 + 말풍선 표시', page.locator('#messages .msg.user.steer.pending').count() == 1)
+        page.click('#btnSend')
+        wait_idle(page, timeout=8000)
+        time.sleep(0.3)
+        check('■ 중단 → 큐·말풍선·실행 모두 깔끔하게 정지', page.evaluate("() => window.CS_APP.getState().pendingSteer") == 0 and page.locator('#messages .msg.user.steer').count() == 0 and '중단될 추가 지시' not in page.inner_text('#messages') and '중단됨' in page.locator('.msg.assistant').last.inner_text())
+        check('중단 후 추가 지시 버튼 숨김 · 입력창 정리', page.evaluate("() => document.getElementById('btnSteer').hidden") and page.input_value('#input') == '')
+
+        # ── 34-6. 최종 답변 없는 빈 응답 → 자동 요약 요청 1회 (추가 라운드 1회)
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log()
+        send(page, 'AGENT: silent tools')
+        wait_text(page, '요약: 방금 워크플로 목록', timeout=15000)
+        wait_idle(page)
+        llm_q = log()['llm']
+        check('도구만 호출하고 빈 답변으로 끝남 → 자동 요약 요청으로 3라운드', len(llm_q) == 3, str(len(llm_q)))
+        if len(llm_q) == 3:
+            last3 = llm_q[2]['messages'][-1] if llm_q[2]['messages'] else {}
+            nudge_cnt = sum(1 for m in llm_q[2]['messages'] if m.get('role') == 'user' and '줄 내로 요약' in (m.get('content') or ''))
+            check('자동 요약 요청 문구가 user 메시지로 1회만 추가됨', last3.get('role') == 'user' and '한 작업과 결과를 한국어 3줄 내로 요약해 줘' in (last3.get('content') or '') and nudge_cnt == 1, json.dumps(last3, ensure_ascii=False)[:200])
+        check('최종 요약 답변 화면 표시 · "(빈 응답)" 말풍선 없음', '요약: 방금 워크플로 목록' in page.locator('.msg.assistant').last.inner_text() and '(빈 응답)' not in page.inner_text('#messages'))
+        check('자동 요약 요청은 내부 안내(note)로 표시', page.locator('#messages .note.auto').count() == 1 and '자동 요약 요청' in page.inner_text('#messages .note.auto'))
+
+        # ── 34-7. 안티 루프: 같은 파일 재읽기 캐시 + 읽기 4회 연속 힌트 + 쓰기 시 초기화
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log()
+        send(page, 'AGENT: dup read')
+        wait_text(page, '이미 읽은 파일이라 GitHub에 다시 요청하지 않았어요', timeout=15000); wait_idle(page)
+        gh_gets = [r for r in log()['gh'] if r['method'] == 'GET' and r['path'].endswith('/contents/README.md')]
+        check('중복 read_file(인자 공백·슬래시 정규화) → GitHub 재요청 0 (README GET 1회)', len(gh_gets) == 1, str([r['path'] for r in log()['gh']]))
+        expand_worklogs(page)
+        dup_card = page.locator('#messages .toolcard').nth(1)
+        check('중복 읽기 카드: “중복 읽기 건너뜀” + 이미 읽은 내용 메모', '중복 읽기' in dup_card.inner_text() and '이미 이번 턴에 읽은 내용' in dup_card.inner_text(), dup_card.inner_text()[:200])
+        llm_d = log()['llm']
+        check('모델에 돌려준 tool 메시지 = 중복 안내 메모(duplicate:true)', bool(llm_d) and '이미 이번 턴에 읽은 내용입니다' in (llm_d[-1]['messages'][-1].get('content') or '') and 'duplicate' in (llm_d[-1]['messages'][-1].get('content') or ''), str(llm_d[-1]['messages'][-1])[:200] if llm_d else '')
+
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log()
+        send(page, 'AGENT: read streak')
+        wait_text(page, '충분히 읽은 뒤 답변했어요', timeout=20000); wait_idle(page)
+        llm_r = log()['llm']
+        has_hint_3 = len(llm_r) > 3 and ('충분히 읽었습니다' in (llm_r[3]['system'] + llm_r[3]['system_tail']))
+        has_hint_4 = len(llm_r) > 4 and ('충분히 읽었습니다' in (llm_r[4]['system'] + llm_r[4]['system_tail']))
+        tail4 = (llm_r[4]['system'] + '\n' + llm_r[4]['system_tail']) if len(llm_r) > 4 else ''
+        check('읽기/검색 도구 4회 연속 → 다음 요청 시스템 메시지에 1줄 힌트', len(llm_r) == 5 and (not has_hint_3) and has_hint_4, f'calls={len(llm_r)} h3={has_hint_3} h4={has_hint_4}')
+        check('힌트 문구: 더 탐색하지 말고 바로 수정(patch_file/write_file) 또는 한국어 답변', '더 탐색하지 말고' in tail4 and 'patch_file' in tail4 and '한국어 답변' in tail4, tail4[-260:])
+
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log()
+        send(page, 'AGENT: write resets')
+        page.wait_for_selector('[data-action="confirm-write"]', timeout=15000)
+        check('읽기 4회 뒤 쓰기 요청 → 커밋 확인 카드(streak.txt)', 'streak.txt' in page.inner_text('.pending-box'))
+        live_wl = page.inner_text('#messages details.worklog.live')
+        check('진행 중 worklog: 펼침 + “확인 대기” + 지금 단계 1줄(승인 대기)', '확인 대기' in live_wl and '지금 ·' in live_wl and '승인 대기' in live_wl and page.locator('#messages details.worklog.live .pending-box').count() == 1, live_wl[:200])
+        page.click('[data-action="confirm-write"]')
+        wait_text(page, '읽기 4회 → 쓰기 → 다시 읽기까지 확인했어요', timeout=20000); wait_idle(page)
+        gh_w = log()['gh']
+        readme_gets = [r for r in gh_w if r['method'] == 'GET' and r['path'].endswith('/contents/README.md')]
+        app_gets = [r for r in gh_w if r['method'] == 'GET' and r['path'].endswith('/contents/src/app.js')]
+        # search_repo가 파일 내용을 1회씩 읽으므로: 읽기1 + search + 쓰기 뒤 다시읽기 = 3회
+        check('쓰기 성공 후 캐시 초기화 → 같은 파일 다시 읽기 허용(README·app.js 각 3회 GET: 읽기+검색+재읽기)', len(readme_gets) == 3 and len(app_gets) == 3, f'readme={len(readme_gets)} app={len(app_gets)}')
+        expand_worklogs(page)
+        check('쓰기 뒤 재읽기는 중복 차단 없이 그대로 진행', page.locator('#messages .toolcard', has_text='중복 읽기 건너뜀').count() == 0, str(page.locator('#messages .toolcard').count()))
+        llm_w = log()['llm']
+        combined_last = (llm_w[-1]['system'] + '\n' + llm_w[-1]['system_tail']) if llm_w else ''
+        check('쓰기 뒤 요청에는 진행 힌트가 사라짐', '충분히 읽었습니다' not in combined_last, combined_last[-200:])
+        put_w = [r for r in gh_w if r['method'] == 'PUT' and r['path'].endswith('/contents/streak.txt')]
+        check('쓰기 PUT 1회(streak.txt)', len(put_w) == 1)
+
+        # ── 34-8. Venice Auto: 도구 2라운드 이상 → obliteratus 즉시 승격
+        page.click('#btnSettings'); page.wait_for_selector('#settingsOverlay.open')
+        page.click('#presetChips [data-preset="venice"]')
+        page.click('#modelChips [data-model="auto"]')
+        page.fill('#setApiKey', VENICE_KEY)
+        page.fill('#setBaseUrl', LLM_BASE)
+        page.click('#settingsOverlay .sheet-foot [data-close="settings"]'); page.wait_for_selector('#settingsOverlay', state='hidden')
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log()
+        send(page, 'AGENT: auto two rounds')
+        wait_text(page, 'Auto 두 라운드 작업을 마쳤어요', timeout=15000); wait_idle(page)
+        models_auto = [r['model'] for r in log()['llm']]
+        check('Auto: 1라운드 deepseek → 도구 2라운드째 바로 obliteratus 승격', models_auto == ['deepseek-v4-1-flash-1214-unrestricted', 'obliteratus-kimi-k3-1-pro'], str(models_auto))
+        page.click('#btnSettings'); page.wait_for_selector('#settingsOverlay.open')
+        page.click('#presetChips [data-preset="custom"]')
+        page.click('#settingsOverlay .sheet-foot [data-close="settings"]'); page.wait_for_selector('#settingsOverlay', state='hidden')
+        check('Custom 복귀(LLM_BASE · mock-agent 유지)', page.evaluate("() => { const s = window.CS_APP.getState(); return s.preset === 'custom' && s.model === 'mock-agent'; }"))
+
+        # ── 34-9. patch_file 매칭 보강 (정규화 단위 검증 + 실제 흐름)
+        pm_units = page.evaluate("""() => {
+          const f = window.CS.github.applyExactPatch;
+          const crlf = f('a\\r\\nb\\r\\nc\\r\\n', 'a\\nb', 'X');
+          const loose = f('    # Demo  \\n\\n    Direct patched README\\t\\n', '  # Demo\\n\\nDirect patched README', '  # Demo\\nNew line here');
+          const ambig = f('same\\nsame\\n', '\\t same ', 'changed');
+          const miss = f('hello\\n', 'no such text', 'x');
+          const multi = f('A\\nB\\nA\\nB\\n', 'A\\nB', 'C');
+          return { crlfOk: crlf.ok, crlfContent: crlf.content, crlfMode: crlf.mode,
+                   looseOk: loose.ok, looseContent: loose.content, looseMode: loose.mode,
+                   ambigOk: ambig.ok, ambigErr: ambig.error || '', missOk: miss.ok, missErr: miss.error || '', multiOk: multi.ok };
+        }""")
+        check('patch 보강①: CRLF(\\r\\n) 파일 + LF(\\n) old_text → 개행 정규화 정확 일치 · 원본 CRLF 유지', pm_units['crlfOk'] and pm_units['crlfContent'] == 'X\r\nc\r\n' and pm_units['crlfMode'] == 'exact', json.dumps(pm_units, ensure_ascii=False)[:240])
+        check('patch 보강②: 줄 끝 공백·들여쓰기 무시 유일 매칭 → 원본 들여쓰기 스타일로 치환', pm_units['looseOk'] and pm_units['looseMode'] == 'normalized' and pm_units['looseContent'] == '    # Demo\n    New line here\n', pm_units['looseContent'])
+        check('patch 보강: 정규화 후 여러 곳 매칭 → 안전하게 거부', (not pm_units['ambigOk']) and '여러 곳' in pm_units['ambigErr'], pm_units['ambigErr'])
+        check('patch 보강③: 0건 오류에 read_file_range · write_file 힌트 포함', (not pm_units['missOk']) and 'read_file_range' in pm_units['missErr'] and 'write_file' in pm_units['missErr'], pm_units['missErr'])
+        check('정확 일치가 여러 곳이면 여전히 거부', not pm_units['multiOk'])
+
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log()
+        send(page, 'AGENT: patch loose')
+        page.wait_for_selector('[data-action="confirm-write"]', timeout=15000)
+        pend_loose = page.inner_text('.pending-box')
+        check('patch 보강 실제 흐름: 들여쓰기·공백이 달라도 승인 카드(diff) 생성', 'README.md' in pend_loose and 'Loosely patched README' in pend_loose and '부분 수정' in pend_loose, pend_loose[:220])
+        page.click('[data-action="confirm-write"]')
+        wait_text(page, '들여쓰기·줄 끝 공백을 무시하고 부분 수정했어요', timeout=15000); wait_idle(page)
+        puts_l = [r for r in log()['gh'] if r['method'] == 'PUT' and r['path'].endswith('/contents/README.md')]
+        dec_l = _b64p.b64decode(puts_l[0]['content_b64']).decode('utf-8') if puts_l else ''
+        check('patch 보강: PUT 내용 = 정규화 치환 결과', len(puts_l) == 1 and dec_l == '# Demo\n\nLoosely patched README\n', repr(dec_l))
+        reset_log()
+        send(page, 'AGENT: patch hint')
+        wait_text(page, '찾지 못해서 read_file_range/write_file 힌트를 안내했어요', timeout=15000); wait_idle(page); expand_worklogs(page)
+        err_txt = page.locator('#messages .toolcard.err').last.inner_text()
+        check('patch 보강: 0건 오류 카드에 read_file_range/write_file 힌트 · PUT 없음', '찾지 못했' in err_txt and 'read_file_range' in err_txt and 'write_file' in err_txt and not any(r['method'] == 'PUT' for r in log()['gh']), err_txt[:260])
+        no_secret_leak(page, 'v1.3.1 기능 전부 뒤')
+        check_layout(page, 'v1.3.1 기능 전부 뒤')
 
         # ───────────────── 25. 최종 보안 · 레이아웃 ─────────────────
         print('[25] 최종 보안 · 레이아웃')
@@ -1429,8 +1723,8 @@ def main():
         page.click('#settingsOverlay .sheet-foot [data-close="settings"]'); page.wait_for_selector('#settingsOverlay', state='hidden')
         keys_ls = page.evaluate("() => Object.keys(localStorage).sort()")
         check('localStorage 키: 설정·세션·비용·프로젝트·업데이트만 (미디어 결과 미저장)', keys_ls in (['codeStudio.projects.v1', 'codeStudio.sessions.v1', 'codeStudio.settings.v1', 'codeStudio.usage.v1'], ['codeStudio.sessions.v1', 'codeStudio.settings.v1', 'codeStudio.usage.v1']), str(keys_ls))
-        no_secret_leak(page, 'v1.3.0 미디어 후 최종')
-        check_layout(page, 'v1.3.0 최종')
+        no_secret_leak(page, 'v1.3.1 미디어 후 최종')
+        check_layout(page, 'v1.3.1 최종')
         page.screenshot(path=os.path.join(ART, 'test-15-final.png'))
 
         # 페이지 오류 확인 (오프라인 리로드 중 낸 콘솔 오류는 제외)

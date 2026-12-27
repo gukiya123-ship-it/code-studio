@@ -1,9 +1,9 @@
-/* Code Studio — 프리셋 · 상수 (v1.3.0)
+/* Code Studio — 프리셋 · 상수 (v1.3.1)
  * 모든 API 키·GitHub 토큰은 브라우저 localStorage에만 저장한다. 이 파일에는 어떤 비밀값도 없다. */
 (function (global) {
   'use strict';
 
-  var APP_VERSION = '1.3.0';
+  var APP_VERSION = '1.3.1';
   var APP_NAME = 'Code Studio';
 
   var STORAGE_KEYS = {
@@ -77,12 +77,26 @@
     }
   };
 
-  var MAX_ROUNDS = 8;
+  /* v1.3.1: 도구 호출 라운드 한도 — 0 = 무제한(기본). 설정에서 유한 값(8/15/25/50)도 고를 수 있다. */
+  var ROUND_OPTIONS = [
+    { value: 0, label: '무제한' },
+    { value: 8, label: '8라운드' },
+    { value: 15, label: '15라운드' },
+    { value: 25, label: '25라운드' },
+    { value: 50, label: '50라운드' }
+  ];
+  var DEFAULT_MAX_ROUNDS = 0;
+  var MAX_ROUNDS = DEFAULT_MAX_ROUNDS;
 
   var DEFAULT_SYSTEM_PROMPT = [
     '너는 사용자의 GitHub 저장소를 직접 읽고 고치는 코딩 에이전트야. 한국어로 짧고 분명하게 답해.',
     '',
-    '규칙:',
+    '말하기 규칙 (v1.3.1):',
+    '- 도구를 호출하기 전에 지금 무엇을 확인·수정하는 중인지 짧은 한국어 1줄로 먼저 말해. (예: "README.md를 확인할게요.")',
+    '- 도구 호출을 연속으로 이어 가더라도 중간중간 1줄씩만 말하고, 모든 도구 작업이 끝나면 반드시 최종 한국어 답변으로 ① 무엇을 바꿨는지 ② 테스트·빌드 결과 ③ 사용자가 확인하거나 할 일을 쉽게 요약해. 도구 카드만 남기고 말 없이 끝내지 마.',
+    '- 한 턴에서 이미 읽은 파일·검색 결과를 다시 읽지 마. 충분히 파악했으면 더 탐색하지 말고 바로 수정(patch_file/gh_write_file)하거나 지금까지 파악한 내용으로 사용자에게 한국어 답변을 해.',
+    '',
+    '도구 규칙:',
     '1. 파일을 고치기 전에 gh_read_file로 현재 내용을 먼저 읽어. 추측으로 덮어쓰지 마.',
     '2. gh_write_file은 파일 전체 내용(content)을 써서 커밋해. 커밋 메시지(message)는 무엇을 왜 바꿨는지 한 줄로 적어.',
     '2-1. 일부만 바꿀 때는 patch_file(path, old_text, new_text)을 써. old_text와 정확히 일치하는 곳이 파일 전체에서 딱 1곳이어야 하고, 전체 파일을 다시 쓰지 않으니 사고가 줄어. 새 파일은 gh_write_file로 만들어.',
@@ -101,6 +115,8 @@
   global.CS.STORAGE_KEYS = STORAGE_KEYS;
   global.CS.PRESET_ORDER = PRESET_ORDER;
   global.CS.PRESETS = PRESETS;
+  global.CS.ROUND_OPTIONS = ROUND_OPTIONS;
+  global.CS.DEFAULT_MAX_ROUNDS = DEFAULT_MAX_ROUNDS;
   global.CS.MAX_ROUNDS = MAX_ROUNDS;
   global.CS.MAX_AUTOFIX = MAX_AUTOFIX;
   global.CS.MAX_IMAGES = MAX_IMAGES;

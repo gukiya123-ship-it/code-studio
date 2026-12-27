@@ -600,15 +600,68 @@
   }
 
   /* 파일 전체에서 oldText 와 정확히 일치하는 곳이 딱 1곳일 때만 newText로 바꾼다 */
+  /* v1.3.1: patch_file 매칭 보강
+     1) \r\n · \r → \n 정규화 후 1차 정확 일치
+     2) 0건이면 줄마다 앞뒤 공백을 정규화(trim)해 유일한 1곳에만 매칭 → 원본 개행·들여쓰기 스타일 유지하며 치환
+     3) 그래도 0건이면 read_file_range/write_file 힌트를 오류 문구에 붙임 (무한 재시도 방지) */
   function applyExactPatch(content, oldText, newText) {
-    var src = String(content == null ? '' : content);
-    var oldT = String(oldText == null ? '' : oldText);
-    var newT = String(newText == null ? '' : newText);
+    var srcRaw = String(content == null ? '' : content);
+    var oldRaw = String(oldText == null ? '' : oldText);
+    var newRaw = String(newText == null ? '' : newText);
+    var eol = srcRaw.indexOf('\r\n') !== -1 ? '\r\n' : (srcRaw.indexOf('\r') !== -1 ? '\r' : '\n');
+    var src = srcRaw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    var oldT = oldRaw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    var newT = newRaw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    function joinBack(text) { return eol === '\n' ? text : text.replace(/\n/g, eol); }
+    var hint = ' 같은 파일의 patch_file이 계속 실패하면 read_file_range로 정확한 줄을 보거나 write_file로 전체 파일을 수정하세요.';
     if (!oldT.length) return { ok: false, error: 'old_text가 비어 있어요. 바꿀 부분을 정확히 적어 주세요.' };
     var first = src.indexOf(oldT);
-    if (first === -1) return { ok: false, error: 'old_text를 파일에서 찾지 못했어요. gh_read_file로 현재 내용을 확인하고 띄어쓰기·줄바꿈까지 똑같이 적어 주세요.' };
-    if (src.indexOf(oldT, first + 1) !== -1) return { ok: false, error: 'old_text가 파일에 여러 곳 있어요. 주변 줄을 포함해 한 곳만 남게 더 길게 적어 주세요.' };
-    return { ok: true, content: src.slice(0, first) + newT + src.slice(first + oldT.length) };
+    if (first !== -1) {
+      if (src.indexOf(oldT, first + 1) !== -1) return { ok: false, error: 'old_text가 파일에 여러 곳 있어요. 주변 줄을 포함해 한 곳만 남게 더 길게 적어 주세요.' };
+      return { ok: true, content: joinBack(src.slice(0, first) + newT + src.slice(first + oldT.length)), mode: 'exact' };
+    }
+    // 2차: 줄 단위 정규화 매칭 (줄 끝 공백 제거 + 앞뒤 들여쓰기 무시)
+    var srcLines = src.split('\n');
+    var oldLines = oldT.split('\n');
+    var oldNorm = oldLines.map(function (l) { return l.trim(); });
+    var lead = 0, trail = oldNorm.length;
+    while (lead < trail && oldNorm[lead] === '') lead++;
+    while (trail > lead && oldNorm[trail - 1] === '') trail--;
+    var coreOld = oldNorm.slice(lead, trail);
+    var coreRaw = oldLines.slice(lead, trail);
+    if (coreOld.length) {
+      var k = coreOld.length;
+      var matches = [];
+      for (var i = 0; i + k <= srcLines.length; i++) {
+        var ok = true;
+        for (var j = 0; j < k; j++) {
+          if (srcLines[i + j].trim() !== coreOld[j]) { ok = false; break; }
+        }
+        if (ok) matches.push(i);
+      }
+      if (matches.length > 1) {
+        return { ok: false, error: 'old_text가 파일에 여러 곳 있어요. 주변 줄을 포함해 한 곳만 남게 더 길게 적어 주세요.' + hint };
+      }
+      if (matches.length === 1) {
+        var start = matches[0];
+        var origLines = srcLines.slice(start, start + k);
+        var firstOrig = origLines.filter(function (l) { return l.trim(); })[0] || '';
+        var firstOld = coreRaw.filter(function (l) { return l.trim(); })[0] || '';
+        var srcIndent = (firstOrig.match(/^[ \t]*/) || [''])[0];
+        var oldIndent = (firstOld.match(/^[ \t]*/) || [''])[0];
+        var newCore = newT.split('\n');
+        while (newCore.length && !newCore[0].trim()) newCore.shift();
+        while (newCore.length && !newCore[newCore.length - 1].trim()) newCore.pop();
+        var outLines = newCore.map(function (l) {
+          if (!l.trim()) return '';
+          var body = (oldIndent && l.indexOf(oldIndent) === 0) ? l.slice(oldIndent.length) : l;
+          return srcIndent + body;
+        });
+        var rebuilt = srcLines.slice(0, start).concat(outLines).concat(srcLines.slice(start + k)).join('\n');
+        return { ok: true, content: joinBack(rebuilt), mode: 'normalized' };
+      }
+    }
+    return { ok: false, error: 'old_text를 파일에서 찾지 못했어요. gh_read_file로 현재 내용을 확인하고 띄어쓰기·줄바꿈까지 똑같이 적어 주세요.' + hint };
   }
 
   global.CS = global.CS || {};
