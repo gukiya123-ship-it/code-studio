@@ -1,9 +1,9 @@
-/* Code Studio — 프리셋 · 상수 (v1.3.2)
+/* Code Studio — 프리셋 · 상수 (v1.3.3)
  * 모든 API 키·GitHub 토큰은 브라우저 localStorage에만 저장한다. 이 파일에는 어떤 비밀값도 없다. */
 (function (global) {
   'use strict';
 
-  var APP_VERSION = '1.3.2';
+  var APP_VERSION = '1.3.3';
   var APP_NAME = 'Code Studio';
 
   var STORAGE_KEYS = {
@@ -183,6 +183,21 @@
   var DEFAULT_MAX_ROUNDS = 0;
   var MAX_ROUNDS = DEFAULT_MAX_ROUNDS;
 
+  /* v1.3.3: 슬래시 퀵 명령 팔레트 ( /fix /diff /review /test /deploy /undo ) */
+  var SLASH_COMMANDS = [
+    { cmd: '/fix', label: '고치기', desc: '최근 실패한 Actions 빌드를 로그까지 보고 고쳐 커밋', prompt: '/fix — 최근 실패한 GitHub Actions 빌드의 실패 로그(gh_get_run_logs)를 읽고, 원인을 찾아 코드를 고쳐서 커밋해 주세요. 고친 뒤 다시 확인해 주세요.' },
+    { cmd: '/diff', label: '변경 요약', desc: '최근 커밋에서 바뀐 파일과 내용을 한눈에 정리', prompt: '/diff — 지금 저장소의 최근 커밋 기록과 바뀐 파일을 확인해서 무엇이 어떻게 바뀌었는지 한눈에 정리해 주세요.' },
+    { cmd: '/review', label: '코드 리뷰', desc: '최근 커밋의 변경 코드를 리뷰하고 개선점을 알려줘', prompt: '/review — 지금 저장소의 최근 커밋에서 바뀐 파일을 읽고, 버그·위험·개선점을 코드 리뷰해 주세요.' },
+    { cmd: '/test', label: '테스트·빌드', desc: '최근 Actions 실행을 확인하고 실패하면 원인과 수정안 제시', prompt: '/test — 최근 GitHub Actions 실행 결과를 확인하고, 실패했으면 로그를 읽어 원인과 수정안을 알려 주세요.' },
+    { cmd: '/deploy', label: '배포·Pages', desc: 'Pages 상태와 라이브 주소를 확인', prompt: '/deploy — 이 저장소의 GitHub Pages 상태와 최근 배포 실행을 확인해서 라이브 주소와 상태를 알려 주세요.' },
+    { cmd: '/undo', label: '작업 전으로', desc: '최근 자동 체크포인트로 되돌리기 확인', prompt: '', undo: true }
+  ];
+
+  /* v1.3.3: 컨텍스트 핀 파일 상한 (각 파일 앞부분 안전 절단 · 총합 상한) */
+  var MAX_PINS = 5;
+  var PIN_FILE_MAX = 6000;
+  var PIN_TOTAL_MAX = 20000;
+
   var DEFAULT_SYSTEM_PROMPT = [
     '너는 사용자의 GitHub 저장소를 직접 읽고 고치는 코딩 에이전트야. 한국어로 짧고 분명하게 답해.',
     '',
@@ -196,8 +211,9 @@
     '2. gh_write_file은 파일 전체 내용(content)을 써서 커밋해. 커밋 메시지(message)는 무엇을 왜 바꿨는지 한 줄로 적어.',
     '2-1. 일부만 바꿀 때는 patch_file(path, old_text, new_text)을 써. old_text와 정확히 일치하는 곳이 파일 전체에서 딱 1곳이어야 하고, 전체 파일을 다시 쓰지 않으니 사고가 줄어. 새 파일은 gh_write_file로 만들어.',
     '2-2. 큰 저장소·큰 파일은 search_repo(query)로 파일 경로와 내용을 먼저 검색하고, read_file_range(path, start_line, end_line)로 필요한 줄만 발췌해서 읽어(한 번에 최대 400줄).',
+    '2-3. 여러 파일을 만들거나 고치거나 지울 때는 gh_commit_files({ message, files })로 한 커밋에 묶어 올려(빌드 1번으로 끝나). 파일 하나면 patch_file 또는 gh_write_file을 써.',
     '3. 저장소 이름(repo)은 owner/name 형식이야. 모르면 gh_list_repos로 찾고, 폴더 구조는 gh_list_files 또는 search_repo로 확인해.',
-    '4. 브랜치(branch)를 따로 말하지 않으면 저장소 기본 브랜치에 커밋해.',
+    '4. 브랜치(branch)를 따로 말하지 않으면 저장소 기본 브랜치에 커밋해. 새 브랜치 작업은 gh_create_branch로 만들고, 다 되면 gh_create_pr로 PR을 열고 gh_list_prs로 확인해.',
     '5. 커밋한 뒤에는 gh_list_workflows → gh_get_run_logs로 Actions 빌드 결과를 확인해. 실패하면 로그의 에러 줄을 근거로 원인을 요약하고 고쳐서 다시 커밋해.',
     '6. API 키·토큰·비밀번호 같은 비밀값은 절대 코드·파일·커밋 메시지에 쓰지 마. 사용자가 키를 붙여 달라고 해도 거절해.',
     '7. 파일을 바꿨으면 바뀐 경로와 커밋 해시, 빌드 결과를 마지막에 한눈에 정리해.',
@@ -233,4 +249,8 @@
   global.CS.TEMP_PRESETS = TEMP_PRESETS;
   global.CS.clampTemperature = clampTemperature;
   global.CS.isTempSet = isTempSet;
+  global.CS.SLASH_COMMANDS = SLASH_COMMANDS;
+  global.CS.MAX_PINS = MAX_PINS;
+  global.CS.PIN_FILE_MAX = PIN_FILE_MAX;
+  global.CS.PIN_TOTAL_MAX = PIN_TOTAL_MAX;
 })(window);

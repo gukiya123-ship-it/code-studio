@@ -311,6 +311,128 @@
     };
   }
 
+  /* ── v1.3.3: Git Data API — 여러 파일을 단일 커밋으로 · 브랜치 · PR ───────── */
+  async function resolveBranch(cfg, repo, branch) {
+    var b = String(branch || '').trim();
+    if (b) return b;
+    try { b = (await api(cfg, '/repos/' + repo)).default_branch || 'main'; } catch (e) { b = 'main'; }
+    return b;
+  }
+  async function getHeadSha(cfg, args) {
+    args = args || {};
+    var repo = repoArg(args.repo, cfg && cfg.repo);
+    var branch = await resolveBranch(cfg, repo, args.branch);
+    var ref = await api(cfg, '/repos/' + repo + '/git/ref/heads/' + encPath(branch));
+    var sha = ref && ref.object && ref.object.sha;
+    if (!sha) throw new Error('브랜치 ' + branch + '의 최신 커밋을 확인하지 못했어요.');
+    return { ok: true, repo: repo, branch: branch, sha: sha };
+  }
+  /* 여러 파일(생성·수정·삭제)을 GitHub Git Data API로 단일 커밋에 묶어 푸시한다.
+     GET ref → GET commit → (POST blobs) → POST tree → POST commit → PATCH ref */
+  async function commitFiles(cfg, args) {
+    args = args || {};
+    var repo = repoArg(args.repo, cfg && cfg.repo);
+    var message = String(args.message || '').trim();
+    if (!message) throw new Error('커밋 메시지(message)가 필요해요.');
+    var filesIn = args.files;
+    if (!Array.isArray(filesIn) || !filesIn.length) throw new Error('커밋할 파일 목록(files)이 필요해요. 예: [{ path, content }], 삭제는 { path, delete: true }.');
+    if (filesIn.length > 50) throw new Error('한 커밋에 최대 50개 파일까지 올릴 수 있어요.');
+    var cleaned = [];
+    var seen = {};
+    for (var i = 0; i < filesIn.length; i++) {
+      var f = filesIn[i] || {};
+      var p = String(f.path || '').replace(/^\/+/, '').trim();
+      if (!p) throw new Error((i + 1) + '번째 파일의 path가 비어 있어요.');
+      if (seen[p]) throw new Error('같은 path가 두 번 들어 있어요: ' + p);
+      seen[p] = true;
+      var isDelete = (f.delete === true || f.delete === 'true');
+      if (isDelete) { cleaned.push({ path: p, delete: true }); continue; }
+      if (typeof f.content !== 'string') throw new Error(p + ' 파일에는 content(문자열)가 필요해요. 삭제는 delete: true.');
+      cleaned.push({ path: p, delete: false, content: f.content });
+    }
+    var branch = await resolveBranch(cfg, repo, args.branch);
+    var ref = await api(cfg, '/repos/' + repo + '/git/ref/heads/' + encPath(branch));
+    var headSha = ref && ref.object && ref.object.sha;
+    if (!headSha) throw new Error('브랜치 ' + branch + '의 최신 커밋을 확인하지 못했어요.');
+    var baseCommit = await api(cfg, '/repos/' + repo + '/git/commits/' + encodeURIComponent(headSha));
+    var baseTree = baseCommit && baseCommit.tree && baseCommit.tree.sha;
+    if (!baseTree) throw new Error('기준 트리(base tree)를 확인하지 못했어요.');
+    var treeEntries = [];
+    var outFiles = [];
+    for (var j = 0; j < cleaned.length; j++) {
+      var c = cleaned[j];
+      if (c.delete) {
+        treeEntries.push({ path: c.path, mode: '100644', type: 'blob', sha: null });
+        outFiles.push({ path: c.path, action: 'delete' });
+      } else {
+        var blob = await api(cfg, '/repos/' + repo + '/git/blobs', { method: 'POST', body: { content: c.content, encoding: 'utf-8' } });
+        var bsha = blob && blob.sha;
+        if (!bsha) throw new Error(c.path + ' blob을 만들지 못했어요.');
+        treeEntries.push({ path: c.path, mode: '100644', type: 'blob', sha: bsha });
+        outFiles.push({ path: c.path, action: 'write', sha: bsha, bytes: new TextEncoder().encode(c.content).length });
+      }
+    }
+    var newTree = await api(cfg, '/repos/' + repo + '/git/trees', { method: 'POST', body: { base_tree: baseTree, tree: treeEntries } });
+    var treeSha = newTree && newTree.sha;
+    if (!treeSha) throw new Error('새 트리를 만들지 못했어요.');
+    var newCommit = await api(cfg, '/repos/' + repo + '/git/commits', { method: 'POST', body: { message: message, tree: treeSha, parents: [headSha] } });
+    var commitSha = newCommit && newCommit.sha;
+    if (!commitSha) throw new Error('새 커밋을 만들지 못했어요.');
+    await api(cfg, '/repos/' + repo + '/git/refs/heads/' + encPath(branch), { method: 'PATCH', body: { sha: commitSha, force: false } });
+    return {
+      ok: true, repo: repo, branch: branch, commit: commitSha, tree: treeSha, base_commit: headSha,
+      html_url: 'https://github.com/' + repo + '/commit/' + commitSha,
+      files: outFiles, count: outFiles.length, message: message
+    };
+  }
+  /* 브랜치 생성: 기준 브랜치 HEAD SHA에서 POST /git/refs */
+  async function createBranch(cfg, args) {
+    args = args || {};
+    var repo = repoArg(args.repo, cfg && cfg.repo);
+    var branch = String(args.branch || '').trim();
+    if (!branch) throw new Error('새 브랜치 이름(branch)이 필요해요.');
+    if (!/^[A-Za-z0-9._\/-]+$/.test(branch) || /^\/|\/$|\/\/|\.\./.test(branch)) throw new Error('브랜치 이름이 올바르지 않아요: ' + branch);
+    var from = await resolveBranch(cfg, repo, args.fromBranch);
+    if (from === branch) throw new Error('새 브랜치 이름이 기준 브랜치(' + from + ')와 같아요.');
+    var ref = await api(cfg, '/repos/' + repo + '/git/ref/heads/' + encPath(from));
+    var sha = ref && ref.object && ref.object.sha;
+    if (!sha) throw new Error('기준 브랜치 ' + from + '의 커밋을 확인하지 못했어요.');
+    await api(cfg, '/repos/' + repo + '/git/refs', { method: 'POST', body: { ref: 'refs/heads/' + branch, sha: sha } });
+    return { ok: true, repo: repo, branch: branch, from: from, sha: sha, ref: 'refs/heads/' + branch };
+  }
+  /* PR 생성: POST /pulls */
+  async function createPr(cfg, args) {
+    args = args || {};
+    var repo = repoArg(args.repo, cfg && cfg.repo);
+    var title = String(args.title || '').trim();
+    if (!title) throw new Error('PR 제목(title)이 필요해요.');
+    var head = String(args.head || '').trim();
+    if (!head) throw new Error('비교할 브랜치(head)가 필요해요.');
+    var base = await resolveBranch(cfg, repo, args.base);
+    var d = await api(cfg, '/repos/' + repo + '/pulls', { method: 'POST', body: { title: title, body: String(args.body || ''), head: head, base: base } });
+    return {
+      ok: true, repo: repo, number: d && d.number, html_url: (d && d.html_url) || ('https://github.com/' + repo + '/pull/' + (d && d.number)),
+      title: (d && d.title) || title, state: (d && d.state) || 'open',
+      head: (d && d.head && d.head.ref) || head, base: (d && d.base && d.base.ref) || base, draft: !!(d && d.draft)
+    };
+  }
+  /* PR 목록: GET /pulls?state=open|closed|all */
+  async function listPrs(cfg, args) {
+    args = args || {};
+    var repo = repoArg(args.repo, cfg && cfg.repo);
+    var st = String(args.state || 'open').toLowerCase();
+    if (['open', 'closed', 'all'].indexOf(st) === -1) st = 'open';
+    var data = await api(cfg, '/repos/' + repo + '/pulls?state=' + st + '&per_page=30');
+    var prs = (Array.isArray(data) ? data : []).map(function (p) {
+      return {
+        number: p.number, title: p.title || '', state: p.state || '', draft: !!p.draft,
+        user: (p.user && p.user.login) || '', head: (p.head && p.head.ref) || '', base: (p.base && p.base.ref) || '',
+        html_url: p.html_url || '', created_at: p.created_at || '', updated_at: p.updated_at || ''
+      };
+    });
+    return { ok: true, repo: repo, state: st, total: prs.length, prs: prs };
+  }
+
   /* ── 커밋 기록 · 이전 시점으로 되돌리기 ───────────────── */
   async function listCommits(cfg, args) {
     args = args || {};
@@ -767,6 +889,11 @@
     readFile: readFile,
     writeFile: writeFile,
     deleteFile: deleteFile,
+    commitFiles: commitFiles,
+    getHeadSha: getHeadSha,
+    createBranch: createBranch,
+    createPr: createPr,
+    listPrs: listPrs,
     getRate: getRate,
     setRateListener: setRateListener,
     rateLimitKorean: rateLimitKorean,

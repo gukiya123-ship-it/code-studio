@@ -384,6 +384,62 @@ class LlmHandler(BaseHandler):
             return
 
     def _scenario(self, last_user, tool_count, last_tool, last_user_images=0):
+        # ── v1.3.3 시나리오 ──
+        if 'AGENT: bare url' in last_user:
+            return ('자세한 변경 내용은 https://github.com/gukiya123-ship-it/code-studio/commit/425e277 에서 확인할 수 있어요.\n'
+                    '인라인 코드 `https://code.example.com/in-code` 와\n\n'
+                    '```\nhttps://code.example.com/in-block\n```\n\n'
+                    '이미 링크된 [문서](https://example.com/ok) 는 그대로, https://example.com/path_(x) 처럼 괄호가 있으면 통째로, 끝 마침표 https://example.com/end. 는 링크 밖이에요.'), []
+        if 'AGENT: run fail log' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_rfl_1', 'type': 'function', 'function': {'name': 'gh_get_run_logs', 'arguments': json.dumps({'run_id': 9001})}}]
+            return '최근 실행 run #12가 실패했어요(AssertionError: expected 2 but got 3). 🔧 바로 고치기로 수정을 요청할 수 있어요.', []
+        if '바로 고치기 요청' in last_user:
+            return '🔧 실패 로그(AssertionError: expected 2 but got 3)를 확인했어요. src/app.js를 고쳐 커밋할 준비가 됐어요.', []
+        if 'AGENT: multi commit' in last_user:
+            files = [
+                {'path': 'multi/a.txt', 'content': 'alpha\n'},
+                {'path': 'src/multi.js', 'content': 'export const multi = 1;\n'},
+            ]
+            if tool_count == 0:
+                return '', [{'id': 'call_mc_1', 'type': 'function', 'function': {'name': 'gh_commit_files', 'arguments': json.dumps({'message': 'feat: add multi files in one commit', 'files': files})}}]
+            return '두 파일을 단일 커밋으로 올렸어요.', []
+        if 'AGENT: multi update' in last_user:
+            files = [
+                {'path': 'multi/a.txt', 'content': 'alpha updated\nsecond line\n'},
+                {'path': 'src/multi.js', 'delete': True},
+            ]
+            if tool_count == 0:
+                return '', [{'id': 'call_mu_1', 'type': 'function', 'function': {'name': 'gh_commit_files', 'arguments': json.dumps({'message': 'feat: update and delete in one commit', 'files': files})}}]
+            return 'multi/a.txt를 수정하고 src/multi.js를 삭제하는 커밋을 하나로 묶었어요.', []
+        if 'AGENT: multi cancel' in last_user:
+            files = [{'path': 'multi/cancel.txt', 'content': 'nope\n'}]
+            if tool_count == 0:
+                return '', [{'id': 'call_mcancel_1', 'type': 'function', 'function': {'name': 'gh_commit_files', 'arguments': json.dumps({'message': 'chore: cancel multi', 'files': files})}}]
+            if 'cancelled' in last_tool or '취소' in last_tool:
+                return '여러 파일 커밋을 취소했어요. 저장소는 그대로예요.', []
+            return '커밋했어요.', []
+        if 'AGENT: multi direct' in last_user:
+            files = [{'path': 'multi/d1.txt', 'content': 'one\n'}, {'path': 'multi/d2.txt', 'content': 'two\n'}]
+            if tool_count == 0:
+                return '', [{'id': 'call_md_1', 'type': 'function', 'function': {'name': 'gh_commit_files', 'arguments': json.dumps({'message': 'docs: direct multi', 'files': files})}}]
+            return '확인 없이 두 파일을 한 커밋으로 올렸어요.', []
+        if 'AGENT: branch pr' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_bp_1', 'type': 'function', 'function': {'name': 'gh_create_branch', 'arguments': json.dumps({'branch': 'feature/v133', 'fromBranch': 'main'})}}]
+            if tool_count == 1:
+                return '', [{'id': 'call_bp_2', 'type': 'function', 'function': {'name': 'gh_create_pr', 'arguments': json.dumps({'title': 'v1.3.3 기능 PR', 'body': '브랜치 도구 테스트', 'head': 'feature/v133', 'base': 'main'})}}]
+            if tool_count == 2:
+                return '', [{'id': 'call_bp_3', 'type': 'function', 'function': {'name': 'gh_list_prs', 'arguments': json.dumps({'state': 'open'})}}]
+            return '브랜치 feature/v133를 만들고 PR #101을 열었어요.', []
+        if 'AGENT: checkpoint write' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_cp_1', 'type': 'function', 'function': {'name': 'gh_write_file', 'arguments': json.dumps({'path': 'checkpoint.txt', 'content': 'before restore\n', 'message': 'test: checkpoint write'})}}]
+            return 'checkpoint.txt를 커밋했어요. 필요하면 작업 전으로 되돌릴 수 있어요.', []
+        if 'AGENT: checkpoint pair' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_cpr_1', 'type': 'function', 'function': {'name': 'gh_commit_files', 'arguments': json.dumps({'message': 'chore: checkpoint restore pair', 'files': [{'path': 'cp1.txt', 'content': 'one\n'}, {'path': 'cp2.txt', 'content': 'two\n'}]})}}]
+            return '두 파일을 하나의 커밋으로 올렸어요. 작업 전으로 되돌리기 버튼이 아래에 있어요.', []
         # ── v1.3.2 시나리오 ──
         if '이전 응답이 중간에 잘렸어' in last_user:
             return ' 이어서 마저 쓴 두 번째 문단이에요.', []
@@ -680,10 +736,16 @@ REPOS = [
 CREATED_REPOS = {}  # v1.3.0: POST /user/repos로 만든 저장소 -> {'files': {path: text}, 'shas': {path: sha}, 'private': bool}
 PAGES = {}          # v1.3.0: GitHub Pages를 켠 저장소 -> {'url': ..., 'status': ...}
 OWNER = 'gukiya123-ship-it'
+# v1.3.3: Git Data API · 브랜치 · PR 목
+BLOBS = {}          # POST /git/blobs -> sha: content
+BRANCH_HEADS = {}   # 'repo::branch' -> head sha
+TREES = {}          # POST /git/trees -> sha: entries
+PULLS = []          # POST /pulls로 만든 PR 모록 (repo 포함)
+PR_NEXT = [101]     # 다음 PR 번호
 
 
-def _created_listing(st, path):
-    files = st['files']
+def _listing_for(files, shas, path):
+    """파일 사전(files)에서 path 폴더의 목록을 만든다 (폴더 먼저 · 이름순). v1.3.3: 데모 저장소의 임의 하위 폴더에도 사용"""
     prefix = path + '/' if path else ''
     entries = []
     dirs = set()
@@ -692,14 +754,17 @@ def _created_listing(st, path):
             continue
         rest = fp[len(prefix):]
         if '/' in rest:
-            d = rest.split('/', 1)[0]
-            dirs.add(d)
+            dirs.add(rest.split('/', 1)[0])
         else:
             content = files[fp]
-            entries.append({'name': rest, 'path': fp, 'type': 'file', 'size': len(content.encode('utf-8')), 'sha': st['shas'].get(fp, 'sha')})
+            entries.append({'name': rest, 'path': fp, 'type': 'file', 'size': len(content.encode('utf-8')) if isinstance(content, str) else 0, 'sha': shas.get(fp, 'sha')})
     out = [{'name': d, 'path': (prefix + d), 'type': 'dir', 'size': 0, 'sha': 'sha-dir-' + d} for d in sorted(dirs)]
     out += sorted(entries, key=lambda e: e['name'])
     return out
+
+
+def _created_listing(st, path):
+    return _listing_for(st['files'], st['shas'], path)
 
 
 def _tree_payload(repo):
@@ -726,8 +791,10 @@ class GhHandler(BaseHandler):
     def _send(self, code, body=b'', ctype='application/json; charset=utf-8', extra=None):
         ex = dict(extra or {})
         low = 'lowrate' in getattr(self, 'path', '')
+        if low:
+            GH_RATE['low'] = True  # v1.3.3: lowrate 저장소를 한 번 보면 이 계정의 남은 한도가 낮은 상태로 유지된다
         ex.setdefault('x-ratelimit-limit', str(GH_RATE['limit']))
-        ex.setdefault('x-ratelimit-remaining', '42' if low else str(GH_RATE['remaining']))
+        ex.setdefault('x-ratelimit-remaining', '42' if (low or GH_RATE.get('low')) else str(GH_RATE['remaining']))
         ex.setdefault('x-ratelimit-reset', str(int(time.time()) + 600))
         super()._send(code, body, ctype, ex)
 
@@ -812,22 +879,6 @@ class GhHandler(BaseHandler):
                     return
                 self._json(404, {'message': 'Not Found'})
                 return
-            if p == '':
-                root_entries = []
-                dirs_seen = set()
-                for fp in sorted(FILES.keys()):
-                    if '/' in fp:
-                        d = fp.split('/', 1)[0]
-                        if d not in dirs_seen:
-                            dirs_seen.add(d)
-                            root_entries.append({'name': d, 'path': d, 'type': 'dir', 'size': 0, 'sha': 'sha-dir-' + d})
-                    else:
-                        root_entries.append({'name': fp, 'path': fp, 'type': 'file', 'size': len(FILES[fp].encode()), 'sha': SHAS.get(fp, 'sha')})
-                self._json(200, root_entries)
-                return
-            if p == 'src':
-                self._json(200, [{'name': fp.split('/', 1)[1], 'path': fp, 'type': 'file', 'size': len(FILES[fp].encode()), 'sha': SHAS.get(fp, 'sha')} for fp in sorted(FILES.keys()) if fp.startswith('src/')])
-                return
             if p in FILES:
                 content = FILES[p]
                 self._json(200, {
@@ -835,6 +886,10 @@ class GhHandler(BaseHandler):
                     'size': len(content.encode()), 'encoding': 'base64',
                     'content': base64.b64encode(content.encode('utf-8')).decode('ascii'),
                 })
+                return
+            if p == '' or any(fp.startswith(p + '/') for fp in FILES):
+                # v1.3.3: 루트뿐 아니라 데모 저장소의 임의 하위 폴더(multi·pin 등)도 목록을 돌려준다
+                self._json(200, _listing_for(FILES, SHAS, p))
                 return
             self._json(404, {'message': 'Not Found'})
             return
@@ -848,12 +903,22 @@ class GhHandler(BaseHandler):
             return
         m = re.match(r'^/repos/([^/]+/[^/]+)/git/ref/heads/(.+)$', path)
         if m:
-            self._json(200, {'ref': 'refs/heads/' + unquote(m.group(2)), 'object': {'sha': HEAD_SHA, 'type': 'commit'}})
+            br = unquote(m.group(2))
+            sha = BRANCH_HEADS.get(m.group(1) + '::' + br, HEAD_SHA)
+            self._json(200, {'ref': 'refs/heads/' + br, 'object': {'sha': sha, 'type': 'commit'}})
             return
         m = re.match(r'^/repos/([^/]+/[^/]+)/git/commits/([0-9a-fA-F]+)$', path)
         if m:
             sha = m.group(2)
             self._json(200, {'sha': sha, 'tree': {'sha': TREE_MAP.get(sha, 'tree-' + sha[:8])}, 'message': 'mock commit'})
+            return
+        m = re.match(r'^/repos/([^/]+/[^/]+)/pulls$', path)
+        if m:
+            repo = m.group(1)
+            q = parse_qs(u.query)
+            st = (q.get('state') or ['open'])[0]
+            prs = [p for p in PULLS if p.get('repo') == repo and (st == 'all' or p.get('state') == st)]
+            self._json(200, prs)
             return
         m = re.match(r'^/repos/([^/]+/[^/]+)/actions/workflows$', path)
         if m:
@@ -1079,25 +1144,108 @@ class GhHandler(BaseHandler):
             self._json(201, {'url': url, 'status': 'building', 'html_url': url, 'source': PAGES[repo]['source']})
             return
         m = re.match(r'^/repos/([^/]+/[^/]+)/git/commits$', path)
-        if not m:
-            self._json(404, {'message': 'Not Found'})
+        if m:
+            self._log('POST', path, {'tree': body.get('tree'), 'parents': body.get('parents'), 'message': body.get('message')})
+            if not body.get('tree') or not body.get('parents'):
+                self._json(422, {'message': 'tree and parents are required'})
+                return
+            import hashlib
+            new_sha = hashlib.md5((str(body.get('tree')) + str(body.get('parents')) + str(time.time())).encode()).hexdigest() + '00000000'
+            TREE_MAP[new_sha] = body['tree']
+            HEAD_SHA = new_sha
+            if body['tree'] == TREE_MAP.get(TARGET_SHA):
+                FILES.clear()
+                FILES.update(RESTORE_SNAPSHOT)
+                SHAS['README.md'] = 'sha-restored-readme'
+                SHAS['src/app.js'] = 'sha-restored-app'
+            self._json(201, {'sha': new_sha, 'tree': {'sha': body['tree']}, 'message': body.get('message', ''), 'parents': body.get('parents', [])})
             return
-        self._log('POST', path, {'tree': body.get('tree'), 'parents': body.get('parents'), 'message': body.get('message')})
-        if not body.get('tree') or not body.get('parents'):
-            self._json(422, {'message': 'tree and parents are required'})
+        # v1.3.3: Git Data API — blob · tree · refs · pulls
+        m = re.match(r'^/repos/([^/]+/[^/]+)/git/blobs$', path)
+        if m:
+            repo = m.group(1)
+            content = body.get('content')
+            if not isinstance(content, str):
+                self._json(422, {'message': 'content is required'})
+                return
+            import hashlib
+            bsha = 'blob-' + hashlib.md5((repo + ':' + content).encode('utf-8')).hexdigest()[:16]
+            BLOBS[bsha] = content
+            self._log('POST', path, {'sha': bsha, 'size': len(content.encode('utf-8'))})
+            self._json(201, {'sha': bsha, 'url': 'https://api.github.com/repos/%s/git/blobs/%s' % (repo, bsha)})
             return
-        import hashlib
-        new_sha = hashlib.md5((str(body.get('tree')) + str(body.get('parents')) + str(time.time())).encode()).hexdigest() + '00000000'
-        TREE_MAP[new_sha] = body['tree']
-        HEAD_SHA = new_sha
-        if body['tree'] == TREE_MAP.get(TARGET_SHA):
-            FILES.clear()
-            FILES.update(RESTORE_SNAPSHOT)
-            SHAS['README.md'] = 'sha-restored-readme'
-            SHAS['src/app.js'] = 'sha-restored-app'
-        self._json(201, {'sha': new_sha, 'tree': {'sha': body['tree']}, 'message': body.get('message', ''), 'parents': body.get('parents', [])})
+        m = re.match(r'^/repos/([^/]+/[^/]+)/git/trees$', path)
+        if m:
+            repo = m.group(1)
+            entries = body.get('tree')
+            if not isinstance(entries, list) or not entries:
+                self._json(422, {'message': 'tree is required'})
+                return
+            st = CREATED_REPOS.get(repo)
+            if st is not None:
+                files, shas = st['files'], st['shas']
+            else:
+                files, shas = FILES, SHAS
+            for e in entries:
+                p = str(e.get('path') or '').lstrip('/')
+                if not p:
+                    continue
+                esha = e.get('sha')
+                if esha is None:
+                    files.pop(p, None)
+                    shas.pop(p, None)
+                else:
+                    files[p] = BLOBS.get(esha, '')
+                    shas[p] = esha
+            import hashlib
+            tsha = 'tree-' + hashlib.md5((str(body.get('base_tree')) + json.dumps(entries, sort_keys=True)).encode()).hexdigest()[:16]
+            TREES[tsha] = entries
+            self._log('POST', path, {'base_tree': body.get('base_tree'), 'entries': [
+                {'path': e.get('path'), 'sha': e.get('sha'), 'delete': e.get('sha') is None} for e in entries]})
+            self._json(201, {'sha': tsha, 'tree': entries})
+            return
+        m = re.match(r'^/repos/([^/]+/[^/]+)/git/refs$', path)
+        if m:
+            repo = m.group(1)
+            ref = str(body.get('ref') or '')
+            sha = body.get('sha')
+            if not ref.startswith('refs/heads/') or not sha:
+                self._json(422, {'message': 'ref (refs/heads/...) and sha are required'})
+                return
+            br = ref[len('refs/heads/'):]
+            key = repo + '::' + br
+            if key in BRANCH_HEADS:
+                self._json(422, {'message': 'Reference already exists'})
+                return
+            BRANCH_HEADS[key] = sha
+            self._log('POST', path, {'ref': ref, 'sha': sha})
+            self._json(201, {'ref': ref, 'object': {'sha': sha, 'type': 'commit'}})
+            return
+        m = re.match(r'^/repos/([^/]+/[^/]+)/pulls$', path)
+        if m:
+            repo = m.group(1)
+            title = str(body.get('title') or '').strip()
+            head = str(body.get('head') or '').strip()
+            base = str(body.get('base') or 'main').strip()
+            if not title or not head:
+                self._json(422, {'message': 'title and head are required'})
+                return
+            num = PR_NEXT[0]
+            PR_NEXT[0] += 1
+            pr = {'number': num, 'title': title, 'body': body.get('body') or '', 'state': 'open', 'draft': False,
+                  'user': {'login': OWNER},
+                  'head': {'ref': head, 'sha': BRANCH_HEADS.get(repo + '::' + head, HEAD_SHA)},
+                  'base': {'ref': base, 'sha': HEAD_SHA},
+                  'html_url': 'https://github.com/%s/pull/%d' % (repo, num),
+                  'created_at': '2026-12-27T10:30:00Z', 'updated_at': '2026-12-27T10:30:00Z'}
+            PULLS.append(dict(pr, repo=repo))
+            self._log('POST', path, {'title': title, 'head': head, 'base': base})
+            self._json(201, pr)
+            return
+        self._json(404, {'message': 'Not Found'})
 
     def do_PATCH(self):
+        global HEAD_SHA
         u = urlparse(self.path)
         path = u.path
         raw = self._body()
@@ -1111,7 +1259,12 @@ class GhHandler(BaseHandler):
             self._json(404, {'message': 'Not Found'})
             return
         self._log('PATCH', path, {'sha': body.get('sha'), 'force': body.get('force')})
-        self._json(200, {'ref': 'refs/heads/' + unquote(m.group(2)), 'object': {'sha': body.get('sha'), 'type': 'commit'}})
+        br = unquote(m.group(2))
+        repo = m.group(1)
+        BRANCH_HEADS[repo + '::' + br] = body.get('sha')
+        if br == 'main':
+            HEAD_SHA = body.get('sha') or HEAD_SHA
+        self._json(200, {'ref': 'refs/heads/' + br, 'object': {'sha': body.get('sha'), 'type': 'commit'}})
 
 
 def serve(handler, port, name):

@@ -17,11 +17,31 @@
     return null;
   }
 
+  /* v1.3.3: 평문 URL 끝에 붙은 문장부호(.,;:!? · 짝 안 맞는 닫는 괄호)는 링크 밖으로 뺀다 */
+  function splitUrlTrail(u) {
+    var t = String(u || '');
+    var trail = '';
+    while (t.length) {
+      var c = t.charAt(t.length - 1);
+      if ('.,;:!?'.indexOf(c) !== -1) { trail = c + trail; t = t.slice(0, -1); continue; }
+      if (c === ')') {
+        var open = (t.match(/\(/g) || []).length;
+        var close = (t.match(/\)/g) || []).length;
+        if (close > open) { trail = c + trail; t = t.slice(0, -1); continue; }
+      }
+      if (c === ']' || c === '}') { trail = c + trail; t = t.slice(0, -1); continue; }
+      break;
+    }
+    return { url: t, trail: trail };
+  }
+
   function inline(text) {
     // text is already HTML-escaped
     var out = '';
     var i = 0;
-    var re = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\(([^)\s]+)\)/g;
+    // v1.3.3: `인라인 코드` · **굵게** · [링크](url) 에 더해, bare https?:// URL 도 자동으로 <a> 링크로
+    // (코드/인라인 코드 안은 먼저 매칭돼 그대로 두고, URL 본문은 &amp; 안의 문자만 허용해 엔티티를 먹지 않는다)
+    var re = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>&]+(?:&amp;[^\s<>&]+)*)/g;
     var m;
     while ((m = re.exec(text)) !== null) {
       out += text.slice(i, m.index);
@@ -32,6 +52,11 @@
       } else if (m[3] != null) {
         var url = safeUrl(m[4]);
         if (url) out += '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + m[3] + '</a>';
+        else out += m[0];
+      } else if (m[5] != null) {
+        var parts = splitUrlTrail(m[5]);
+        var bare = safeUrl(parts.url);
+        if (bare) out += '<a href="' + bare + '" target="_blank" rel="noopener noreferrer">' + bare + '</a>' + parts.trail;
         else out += m[0];
       }
       i = m.index + m[0].length;

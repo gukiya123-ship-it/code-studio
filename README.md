@@ -1,9 +1,22 @@
-# Code Studio (v1.3.2)
+# Code Studio (v1.3.3)
 
-폰에서 GitHub 저장소를 읽고, 고치고, 커밋하고, GitHub Actions 빌드·에러 로그·아티팩트(APK) 다운로드까지 하는 AI 코딩 PWA(설치형 웹앱)예요. v1.2.0부터 Venice **이미지 생성·편집**과 **영상 생성(견적 → 확인 → 폴링)**·**영상 업로드 프레임 인식**이, v1.3.0부터 **새 앱 원클릭 생성(PWA·APK)·인앱 미리보기·부분 수정(patch_file)·백업/복원·음성 받아쓰기·저장소 검색·Codespaces**가, v1.3.1부터 **라운드 무제한(기본)·작업 중 추가 지시(스티어링)·답변 강화·작업 기록 접기·반복 탐색 방지·patch_file 매칭 보강**이, v1.3.2부터 **추론 강도(reasoning_effort) 조절·temperature·생각 과정 접힘 표시·잘림 감지+이어서 쓰기·일시 오류 자동 재시도·stream_options usage 수집·다시 생성/질문 수정/대화 검색·입력 임시저장·파일 삭제 도구·GitHub 호출 한도 안내·오프라인 배너**가 들어 있어요.
+폰에서 GitHub 저장소를 읽고, 고치고, 커밋하고, GitHub Actions 빌드·에러 로그·아티팩트(APK) 다운로드까지 하는 AI 코딩 PWA(설치형 웹앱)예요. v1.2.0부터 Venice **이미지 생성·편집**과 **영상 생성(견적 → 확인 → 폴링)**·**영상 업로드 프레임 인식**이, v1.3.0부터 **새 앱 원클릭 생성(PWA·APK)·인앱 미리보기·부분 수정(patch_file)·백업/복원·음성 받아쓰기·저장소 검색·Codespaces**가, v1.3.1부터 **라운드 무제한(기본)·작업 중 추가 지시(스티어링)·답변 강화·작업 기록 접기·반복 탐색 방지·patch_file 매칭 보강**이, v1.3.2부터 **추론 강도(reasoning_effort) 조절·temperature·생각 과정 접힘 표시·잘림 감지+이어서 쓰기·일시 오류 자동 재시도·stream_options usage 수집·다시 생성/질문 수정/대화 검색·입력 임시저장·파일 삭제 도구·GitHub 호출 한도 안내·오프라인 배너**가 들어 있어요. v1.3.3부터 **여러 파일 단일 커밋(gh_commit_files)·작업 전 자동 체크포인트 + 1탭 복원·브랜치/PR 도구(gh_create_branch·gh_create_pr·gh_list_prs)·슬래시 퀵 명령(/fix /diff /review /test /deploy /undo)·컨텍스트 파일 핀 고정(📌)·저장소별 자동 모델/추론 강도 매핑·Actions 실패 1탭 바로 고치기 배너 + 완료 진동/알림·평문 URL 자동 링크화**가 들어 있어요.
 
 - 라이브: https://gukiya123-ship-it.github.io/code-studio/
 - 순수 검정/다크 모드 · 390×844 모바일 기준 · 오프라인 캐시(PWA) · 자동 업데이트(버전 시트)
+
+## v1.3.3 추가 기능
+
+- **멀티 파일 단일 커밋 `gh_commit_files({ repo?, branch?, message, files: [{ path, content?, delete? }] })`** — GitHub Git Data API(`GET ref → GET commit → POST blobs → POST tree → POST commit → PATCH ref`)로 여러 파일 생성·수정·삭제를 **단일 커밋**으로 묶어 푸시해요(Actions 빌드 여러 번 낭비 제거). `커밋 전 확인`이 켜져 있으면 변경 파일 목록(경로·수정/새 파일/삭제 pill·파일별 `+N −M`·미리보기 diff)을 한눈에 보여 주는 **단일 확인 카드**를 띄우고, 꺼져 있으면 바로 커밋해요. 비밀값이 든 파일이 하나라도 있으면 커밋을 막고, 실행 뒤 `turnCache` 초기화.
+- **작업 전 자동 체크포인트 + 1탭 복원** — 한 턴에서 첫 쓰기/삭제/멀티 커밋 도구가 실행되기 직전에 현재 브랜치 HEAD SHA를 자동 기록해요(`checkpoint`: `{ id, repo, branch, sha, at, label }`, 도구 메타 `meta.checkpoint` + `session.checkpoints`). 해당 답변 카드 하단에 작은 **`↩ 작업 전으로 되돌리기`** 버튼을 띄우고, 탭 → 확인 박스 → `복원 실행` 시 기존 rollback 로직(`restoreCommit`: 대상 커밋 tree로 새 복원 커밋 + ref PATCH)으로 되돌려요(기록 보존). 한 번 되돌리면 버튼이 `↩ 작업 전으로 되돌림`으로 비활성.
+- **브랜치 · PR 도구** — `gh_create_branch({ branch, fromBranch? })`(기준 브랜치 HEAD SHA에서 `POST /git/refs`), `gh_create_pr({ title, body?, head, base? })`(`POST /pulls` → 번호·링크), `gh_list_prs({ state? })`(open/closed/all 목록).
+- **슬래시 퀵 명령 팔레트** — 입력창에 `/`로 시작하거나 입력창 옆 작은 **`/`** 버튼을 탭하면 6개 퀵 명령(**`/fix` · `/diff` · `/review` · `/test` · `/deploy` · `/undo`**) 팔레트가 떠요. 탭하면 입력창에 프롬프트가 깔끔히 채워지고 커서 포커스(자동 전송 안 함 — 확인 후 전송). 입력한 `/` 뒤 글자로 필터되고, **`/undo`**는 최근 체크포인트가 있으면 확인 박스를 바로 열어 주고 없으면 안내 토스트만 띄워요.
+- **컨텍스트 파일 핀 고정 (📌 핀 파일 바구니)** — GitHub 파일 목록/미리보기의 각 파일 옆 **📌** 버튼으로 현재 저장소의 자주 보는 파일을 최대 **5개**까지 핀 고정해요(`projects[repo].pins`). 채팅 상단 접힘 바 **`📌 핀 파일 N개`**에서 경로·✕ 해제를 보고, 채팅을 보내면 핀된 파일 내용이 시스템 메시지에 자동 첨부돼요(각 파일 **앞부분 6,000자** 안전 절단 + **총합 20,000자** 상한, 초과 시 생략 안내 · 빈 핀이면 예전처럼 미첨부).
+- **저장소별 자동 모델 · 추론 강도 매핑 (`repoProfiles`)** — GitHub 시트 › `저장소 기본 모델`에서 현재 프리셋·모델·추론 강도를 저장/해제해요. 저장소를 바꾸면 저장해 둔 기본값을 자동 적용하고 짧은 토스트(`저장소 기본: … 적용`)를 띄워요.
+- **Actions 실패 1탭 `🔧 바로 고치기` 배너 + 완료 진동/알림** — Actions 실행이 `failure`로 확인되면 입력창 위에 실패 요약 배너(`❌ 빌드 실패 · run #N`)와 **`🔧 바로 고치기`** 버튼을 띄워요. 탭하면 실패 로그 요약을 가져와 AI에 수정 요청으로 자동 전송해요(배너 닫기 ✕). 완료(`success`/`failure`) 시 `navigator.vibrate(120)`을 호출하고, 브라우저 Notification 권한을 이미 허용한 경우에만 웹 알림을 보여요 — **권한 팝업은 설정 › `빌드 완료 알림 켜기` 버튼을 눌렀을 때만** 요청해요(강제 팝업 없음).
+- **평문 URL 자동 링크화** — 모델 답변에 마크다운 링크 없이 나온 `https://…` 평문 URL도 폰에서 바로 탭할 수 있게 `<a href="…" target="_blank" rel="noopener noreferrer">`로 자동 변환해요(코드 블록·인라인 코드 안은 제외, `https?://`만 · 끝 문장부호는 링크 밖 · HTML 이스케이프로 XSS 방지).
+- **입력창 플레이스홀더 세로 정렬 보정** — Android Chrome에서 `요청을 입력하세요`가 아래에서 잘려 보이지 않게 `#input`을 `box-sizing: border-box` · 고정 `24px` 줄높이 · `8px` 위아래 패딩 · `min-height: 40px`로 정렬했어요.
+- **하위호환** — `localStorage` 키(`codeStudio.settings.v1`·`sessions.v1`·`usage.v1`·`projects.v1`)와 기존 API 키·PAT 유지. 새 값(`repoProfiles`, `pins`, `session.checkpoints`)은 기존 키 안에 선택 필드로만 들어가요.
 
 ## v1.3.2 추가 기능
 
@@ -106,11 +119,11 @@
    - `Custom` — Base URL·모델 ID 직접 입력
 2. **GitHub 연동** (Personal Access Token은 `localStorage`에만 저장)
    - 토큰 발급 바로가기: `https://github.com/settings/tokens/new?scopes=repo,workflow&description=code-studio`
-   - AI 도구(function calling): `gh_list_repos`, `gh_list_files`, `gh_read_file`, `gh_write_file`, `gh_list_workflows`, `gh_get_run_logs`, `search_repo`, `read_file_range`, `patch_file`, `gh_delete_file`
+   - AI 도구(function calling, 14종): `gh_list_repos`, `gh_list_files`, `gh_read_file`, `gh_write_file`, `gh_list_workflows`, `gh_get_run_logs`, `search_repo`, `read_file_range`, `patch_file`, `gh_delete_file`, `gh_commit_files`, `gh_create_branch`, `gh_create_pr`, `gh_list_prs`
      - 커밋 전 확인(diff) 토글 · 승인/취소 · 에이전트 루프(라운드 한도 기본 무제한, 설정에서 8/15/25/50 선택) · 중간 중단 · 작업 중 추가 지시(스티어링) · 작업 기록 접기 · 반복 읽기 캐시/힌트
      - API 키·PAT·`sk-…`·개인키가 파일 내용에 있으면 커밋 차단(`patch_file`은 바뀐 최종 내용 기준)
    - 직접 버튼: GitHub 시트의 파일 보기/편집 커밋, Actions 워크플로·실행 목록, 빌드 로그 요약, **아티팩트(APK 등) 다운로드**, **Release 페이지 바로가기**, **새 앱 만들기·미리보기·Pages 상태 확인·워크플로 추가·Codespaces 열기**
-3. **채팅** — 스트리밍 응답(SSE), Markdown/코드블록 복사, tool/diff 카드, 대화 히스토리 저장, 커스텀 시스템 프롬프트, 추론 강도·temperature, 생각 과정 접힘, 잘림 이어쓰기, 자동 재시도, 다시 생성·질문 수정·대화 검색, 입력 임시저장
+3. **채팅** — 스트리밍 응답(SSE), Markdown/코드블록 복사(평문 URL 자동 링크화), tool/diff 카드, 대화 히스토리 저장, 커스텀 시스템 프롬프트, 추론 강도·temperature, 생각 과정 접힘, 잘림 이어쓰기, 자동 재시도, 다시 생성·질문 수정·대화 검색, 입력 임시저장, 슬래시 퀵 명령 팔레트, 📌 핀 파일 바구니, ↩ 작업 전으로 되돌리기
 
 ## 파일
 
@@ -118,10 +131,10 @@
 | --- | --- |
 | `index.html` | 화면 마크업 |
 | `styles.css` | 검정/다크 테마 |
-| `presets.js` | 프리셋·기본 시스템 프롬프트·버전 |
+| `presets.js` | 프리셋·기본 시스템 프롬프트·슬래시 명령·핀 상한·버전 |
 | `markdown.js` | Markdown 렌더 + 줄 diff |
-| `templates.js` | v1.3.2 새 앱 템플릿(PWA · APK · APK+Drive 워크플로) |
-| `github.js` | GitHub REST API 클라이언트(저장소 생성 · Pages · 트리 검색 · 줄 범위 · 부분 수정 치환) |
+| `templates.js` | v1.3.3 새 앱 템플릿(PWA · APK · APK+Drive 워크플로) |
+| `github.js` | GitHub REST API 클라이언트(저장소 생성 · Pages · 트리 검색 · 줄 범위 · 부분 수정 치환 · 멀티 파일 단일 커밋 · 브랜치 · PR) |
 | `app.js` | UI·저장소·스트리밍·에이전트 루프 |
 | `sw.js` / `manifest.webmanifest` | PWA 캐시·오프라인·업데이트 |
 | `icon-*.png` / `icon.svg` | 아이콘 |
