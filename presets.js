@@ -1,9 +1,9 @@
-/* Code Studio — 프리셋 · 상수 (v1.0.0)
+/* Code Studio — 프리셋 · 상수 (v1.3.0)
  * 모든 API 키·GitHub 토큰은 브라우저 localStorage에만 저장한다. 이 파일에는 어떤 비밀값도 없다. */
 (function (global) {
   'use strict';
 
-  var APP_VERSION = '1.2.0';
+  var APP_VERSION = '1.3.0';
   var APP_NAME = 'Code Studio';
 
   var STORAGE_KEYS = {
@@ -85,7 +85,9 @@
     '규칙:',
     '1. 파일을 고치기 전에 gh_read_file로 현재 내용을 먼저 읽어. 추측으로 덮어쓰지 마.',
     '2. gh_write_file은 파일 전체 내용(content)을 써서 커밋해. 커밋 메시지(message)는 무엇을 왜 바꿨는지 한 줄로 적어.',
-    '3. 저장소 이름(repo)은 owner/name 형식이야. 모르면 gh_list_repos로 찾고, 폴더 구조는 gh_list_files로 확인해.',
+    '2-1. 일부만 바꿀 때는 patch_file(path, old_text, new_text)을 써. old_text와 정확히 일치하는 곳이 파일 전체에서 딱 1곳이어야 하고, 전체 파일을 다시 쓰지 않으니 사고가 줄어. 새 파일은 gh_write_file로 만들어.',
+    '2-2. 큰 저장소·큰 파일은 search_repo(query)로 파일 경로와 내용을 먼저 검색하고, read_file_range(path, start_line, end_line)로 필요한 줄만 발췌해서 읽어(한 번에 최대 400줄).',
+    '3. 저장소 이름(repo)은 owner/name 형식이야. 모르면 gh_list_repos로 찾고, 폴더 구조는 gh_list_files 또는 search_repo로 확인해.',
     '4. 브랜치(branch)를 따로 말하지 않으면 저장소 기본 브랜치에 커밋해.',
     '5. 커밋한 뒤에는 gh_list_workflows → gh_get_run_logs로 Actions 빌드 결과를 확인해. 실패하면 로그의 에러 줄을 근거로 원인을 요약하고 고쳐서 다시 커밋해.',
     '6. API 키·토큰·비밀번호 같은 비밀값은 절대 코드·파일·커밋 메시지에 쓰지 마. 사용자가 키를 붙여 달라고 해도 거절해.',

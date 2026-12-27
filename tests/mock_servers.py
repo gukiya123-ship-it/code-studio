@@ -357,6 +357,42 @@ class LlmHandler(BaseHandler):
                 return '', [{'id': 'call_log_1', 'type': 'function', 'function': {'name': 'gh_get_run_logs', 'arguments': '{}'}}]
             return ('README.md를 수정해서 커밋했어요. 최근 빌드(run #12)는 실패했고 `AssertionError: expected 2 but got 3`가 원인이에요.\n\n'
                     '```diff\n- # Demo\n+ # Demo\n+ ## Usage\n```\n\n다음에 고칠 부분을 말해 주세요.'), []
+        if 'AGENT: patch readme' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_pr_1', 'type': 'function', 'function': {'name': 'patch_file', 'arguments': json.dumps({
+                    'path': 'README.md', 'old_text': 'Restored old README', 'new_text': 'Patched hello from code-studio!', 'message': 'docs: patch readme'})}}]
+            return 'README.md를 부분 수정해서 커밋했어요.', []
+        if 'AGENT: patch missing' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_pm_1', 'type': 'function', 'function': {'name': 'patch_file', 'arguments': json.dumps({
+                    'path': 'README.md', 'old_text': 'THIS TEXT DOES NOT EXIST', 'new_text': 'x'})}}]
+            return 'old_text를 찾지 못했다고 알려 줬어요.', []
+        if 'AGENT: patch dup' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_pd_1', 'type': 'function', 'function': {'name': 'patch_file', 'arguments': json.dumps({
+                    'path': 'README.md', 'old_text': '\n', 'new_text': '\n\n'})}}]
+            return 'old_text가 여러 곳이라 막혔다고 알려 줬어요.', []
+        if 'AGENT: patch secret' in last_user:
+            if tool_count == 0:
+                fake_sk2 = 'sk' + '-abcdefghijklmnopqrstuvwxyz' + '0987654321'
+                return '', [{'id': 'call_ps_1', 'type': 'function', 'function': {'name': 'patch_file', 'arguments': json.dumps({
+                    'path': 'README.md', 'old_text': 'Patched hello from code-studio!', 'new_text': 'token = "' + fake_sk2 + '"'})}}]
+            return '비밀값이 바뀐 내용에 들어 있어 부분 수정 커밋을 막았어요.', []
+        if 'AGENT: patch direct' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_pdr_1', 'type': 'function', 'function': {'name': 'patch_file', 'arguments': json.dumps({
+                    'path': 'README.md', 'old_text': 'Patched hello from code-studio!', 'new_text': 'Direct patched README'})}}]
+            return '확인 없이 바로 부분 수정 커밋했어요.', []
+        if 'AGENT: search range' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_sr_1', 'type': 'function', 'function': {'name': 'search_repo', 'arguments': json.dumps({'query': 'console'})}}]
+            if tool_count == 1:
+                return '', [{'id': 'call_rr_1', 'type': 'function', 'function': {'name': 'read_file_range', 'arguments': json.dumps({'path': 'src/app.js', 'start_line': 1, 'end_line': 1})}}]
+            return '검색과 줄 범위 읽기 완료', []
+        if 'AGENT: range big' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_rb_1', 'type': 'function', 'function': {'name': 'read_file_range', 'arguments': json.dumps({'path': 'src/app.js', 'start_line': 1, 'end_line': 999})}}]
+            return '줄 범위가 너무 커서 막혔다고 알려 줬어요.', []
         if 'AGENT: leak stored' in last_user:
             if tool_count == 0:
                 fake_stored = 'sk' + '-test' + '-secret' + '-key' + '-123'
@@ -471,6 +507,51 @@ REPOS = [
 ]
 
 
+CREATED_REPOS = {}  # v1.3.0: POST /user/repos로 만든 저장소 -> {'files': {path: text}, 'shas': {path: sha}, 'private': bool}
+PAGES = {}          # v1.3.0: GitHub Pages를 켠 저장소 -> {'url': ..., 'status': ...}
+OWNER = 'gukiya123-ship-it'
+
+
+def _created_listing(st, path):
+    files = st['files']
+    prefix = path + '/' if path else ''
+    entries = []
+    dirs = set()
+    for fp in files:
+        if not fp.startswith(prefix):
+            continue
+        rest = fp[len(prefix):]
+        if '/' in rest:
+            d = rest.split('/', 1)[0]
+            dirs.add(d)
+        else:
+            content = files[fp]
+            entries.append({'name': rest, 'path': fp, 'type': 'file', 'size': len(content.encode('utf-8')), 'sha': st['shas'].get(fp, 'sha')})
+    out = [{'name': d, 'path': (prefix + d), 'type': 'dir', 'size': 0, 'sha': 'sha-dir-' + d} for d in sorted(dirs)]
+    out += sorted(entries, key=lambda e: e['name'])
+    return out
+
+
+def _tree_payload(repo):
+    if repo == 'gukiya123-ship-it/demo':
+        files = {p: len(c.encode('utf-8')) for p, c in FILES.items()}
+        shas = SHAS
+    else:
+        st = CREATED_REPOS.get(repo)
+        if st is None:
+            return None
+        files = {p: len(c.encode('utf-8')) for p, c in st['files'].items()}
+        shas = st['shas']
+    dirs = set()
+    for p in files:
+        parts = p.split('/')
+        for i in range(1, len(parts)):
+            dirs.add('/'.join(parts[:i]))
+    tree = [{'path': d, 'mode': '040000', 'type': 'tree', 'sha': 'sha-dir-' + d.replace('/', '-')} for d in sorted(dirs)]
+    tree += [{'path': p, 'mode': '100644', 'type': 'blob', 'size': files[p], 'sha': shas.get(p, 'sha-' + p)} for p in sorted(files)]
+    return {'sha': 'tree-' + repo.split('/')[-1], 'tree': tree, 'truncated': False}
+
+
 class GhHandler(BaseHandler):
     def _log(self, method, path, extra=None):
         with LOCK:
@@ -489,8 +570,28 @@ class GhHandler(BaseHandler):
         u = urlparse(self.path)
         path = u.path
         self._log('GET', path)
+        if path.startswith('/pages/'):
+            # Pages 라이브 URL 목 (앱의 URL 상태 체크용 · CORS 허용)
+            self._send(200, '<!doctype html><html><body><h1>live</h1><p>' + path + '</p></body></html>', 'text/html; charset=utf-8')
+            return
         if path == '/user/repos':
             self._json(200, REPOS)
+            return
+        m = re.match(r'^/repos/([^/]+/[^/]+)/pages$', path)
+        if m:
+            repo = m.group(1)
+            if repo in PAGES:
+                self._json(200, PAGES[repo])
+            else:
+                self._json(404, {'message': 'Not Found'})
+            return
+        m = re.match(r'^/repos/([^/]+/[^/]+)/git/trees/(.+)$', path)
+        if m:
+            payload = _tree_payload(m.group(1))
+            if payload is None:
+                self._json(404, {'message': 'Not Found'})
+            else:
+                self._json(200, payload)
             return
         m = re.match(r'^/repos/([^/]+/[^/]+)$', path)
         if m:
@@ -504,6 +605,26 @@ class GhHandler(BaseHandler):
         m = re.match(r'^/repos/([^/]+/[^/]+)/contents/?(.*)$', path)
         if m:
             repo, p = m.group(1), unquote(m.group(2)).strip('/')
+            st = CREATED_REPOS.get(repo)
+            if st is not None:
+                if p == '' or any(fp.startswith(p + '/') for fp in st['files']):
+                    # 파일 경로가 폴더로도 쓰이지 않으면 그 파일을 돌려준다
+                    if p in st['files'] and not any(fp.startswith(p + '/') for fp in st['files']):
+                        content = st['files'][p]
+                        self._json(200, {'type': 'file', 'name': os.path.basename(p), 'path': p, 'sha': st['shas'][p],
+                                         'size': len(content.encode()), 'encoding': 'base64',
+                                         'content': base64.b64encode(content.encode('utf-8')).decode('ascii')})
+                        return
+                    self._json(200, _created_listing(st, p))
+                    return
+                if p in st['files']:
+                    content = st['files'][p]
+                    self._json(200, {'type': 'file', 'name': os.path.basename(p), 'path': p, 'sha': st['shas'][p],
+                                     'size': len(content.encode()), 'encoding': 'base64',
+                                     'content': base64.b64encode(content.encode('utf-8')).decode('ascii')})
+                    return
+                self._json(404, {'message': 'Not Found'})
+                return
             if p == '':
                 self._json(200, [
                     {'name': 'README.md', 'path': 'README.md', 'type': 'file', 'size': len(FILES['README.md'].encode()), 'sha': SHAS['README.md']},
@@ -624,6 +745,36 @@ class GhHandler(BaseHandler):
         repo, p = m.group(1), unquote(m.group(2))
         self._log('PUT', path, {'sha': body.get('sha'), 'branch': body.get('branch'), 'message': body.get('message'),
                                  'content_b64': body.get('content')})
+        st = CREATED_REPOS.get(repo)
+        if st is not None:
+            if not body.get('message') or not body.get('content'):
+                self._json(422, {'message': 'message and content are required'})
+                return
+            exists = p in st['files']
+            if exists and body.get('sha') != st['shas'][p]:
+                self._json(409, {'message': '%s does not match %s' % (st['shas'][p], body.get('sha'))})
+                return
+            if (not exists) and body.get('sha'):
+                self._json(422, {'message': 'sha given for a new file'})
+                return
+            try:
+                content = base64.b64decode(body['content']).decode('utf-8')
+            except Exception:
+                self._json(422, {'message': 'content is not valid base64'})
+                return
+            st['files'][p] = content
+            new_sha = 'sha-%s-%d' % (p.replace('/', '-'), len(COMMITS) + 2)
+            st['shas'][p] = new_sha
+            commit = ''.join(random.choice('0123456789abcdef') for _ in range(40))
+            COMMITS.append({'path': p, 'repo': repo, 'message': body['message'], 'branch': body.get('branch'), 'commit': commit, 'content': content})
+            for r in REPOS:
+                if r['full_name'] == repo:
+                    r['updated_at'] = '2026-12-27T10:00:00Z'
+            self._json(200 if exists else 201, {
+                'content': {'name': os.path.basename(p), 'path': p, 'sha': new_sha, 'type': 'file'},
+                'commit': {'sha': commit, 'html_url': 'https://github.com/%s/commit/%s' % (repo, commit)},
+            })
+            return
         if not body.get('message') or not body.get('content'):
             self._json(422, {'message': 'message and content are required'})
             return
@@ -659,9 +810,44 @@ class GhHandler(BaseHandler):
         path = u.path
         raw = self._body()
         try:
-            body = json.loads(raw.decode('utf-8'))
+            body = json.loads(raw.decode('utf-8')) if raw else {}
         except Exception:
             self._json(400, {'message': 'bad json'})
+            return
+        if path == '/user/repos':
+            name = str(body.get('name') or '').strip()
+            self._log('POST', path, {'name': name, 'private': bool(body.get('private')), 'description': body.get('description')})
+            if not re.match(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$', name):
+                self._json(422, {'message': 'name is invalid'})
+                return
+            full = OWNER + '/' + name
+            if any(r['full_name'] == full for r in REPOS):
+                self._json(422, {'message': 'name already exists on this account'})
+                return
+            repo = {'full_name': full, 'private': bool(body.get('private')), 'default_branch': 'main',
+                    'description': body.get('description') or '', 'html_url': 'https://github.com/' + full,
+                    'updated_at': '2026-12-27T10:00:00Z'}
+            REPOS.insert(0, repo)
+            CREATED_REPOS[full] = {'files': {}, 'shas': {}, 'private': bool(body.get('private'))}
+            self._json(201, repo)
+            return
+        m = re.match(r'^/repos/([^/]+/[^/]+)/pages$', path)
+        if m:
+            repo = m.group(1)
+            src = body.get('source') if isinstance(body.get('source'), dict) else {}
+            self._log('POST', path, {'branch': src.get('branch'), 'src_path': src.get('path')})
+            if not any(r['full_name'] == repo for r in REPOS):
+                self._json(404, {'message': 'Not Found'})
+                return
+            if 'nopages' in repo:
+                self._json(422, {'message': 'GitHub Pages is not available for this repository'})
+                return
+            if repo in PAGES:
+                self._json(409, {'message': 'GitHub Pages site already exists'})
+                return
+            url = 'http://127.0.0.1:%d/pages/%s/' % (self.server.server_port, repo)
+            PAGES[repo] = {'url': url, 'status': 'built', 'html_url': url, 'source': {'branch': src.get('branch') or 'main', 'path': src.get('path') or '/'}}
+            self._json(201, {'url': url, 'status': 'building', 'html_url': url, 'source': PAGES[repo]['source']})
             return
         m = re.match(r'^/repos/([^/]+/[^/]+)/git/commits$', path)
         if not m:

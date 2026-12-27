@@ -436,6 +436,181 @@
     };
   }
 
+  /* ── v1.3.0: 새 저장소 만들기 · GitHub Pages ───────────────────── */
+  async function createRepo(cfg, args) {
+    args = args || {};
+    var name = String(args.name || '').trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(name)) {
+      throw new Error('저장소 이름은 영문·숫자로 시작하고 영문·숫자·- _ . 만 쓸 수 있어요 (100자 이내).');
+    }
+    var body = {
+      name: name,
+      private: !!args.isPrivate,
+      description: String(args.description || '').trim(),
+      auto_init: true
+    };
+    var r = await api(cfg, '/user/repos', { method: 'POST', body: body });
+    var out = normRepo(r);
+    out.created = true;
+    return out;
+  }
+
+  async function getPages(cfg, args) {
+    args = args || {};
+    var repo = repoArg(args.repo, cfg && cfg.repo);
+    try {
+      var d = await api(cfg, '/repos/' + repo + '/pages');
+      return {
+        ok: true, enabled: true, repo: repo,
+        url: (d && d.url) || '', status: (d && d.status) || '',
+        html_url: (d && d.html_url) || '',
+        source: (d && d.source) || null
+      };
+    } catch (e) {
+      if (e && e.status === 404) return { ok: true, enabled: false, repo: repo, url: '', status: '' };
+      throw e;
+    }
+  }
+
+  async function enablePages(cfg, args) {
+    args = args || {};
+    var repo = repoArg(args.repo, cfg && cfg.repo);
+    var branch = String(args.branch || '').trim();
+    if (!branch) {
+      try { branch = (await api(cfg, '/repos/' + repo)).default_branch || 'main'; } catch (e) { branch = 'main'; }
+    }
+    try {
+      var d = await api(cfg, '/repos/' + repo + '/pages', {
+        method: 'POST', body: { source: { branch: branch, path: '/' } }
+      });
+      return {
+        ok: true, enabled: true, repo: repo,
+        url: (d && d.url) || ('https://' + repo.split('/')[0] + '.github.io/' + repo.split('/')[1] + '/'),
+        status: (d && d.status) || 'building', html_url: (d && d.html_url) || ''
+      };
+    } catch (e) {
+      if (e && e.status === 409) {
+        // 이미 켜져 있음
+        return await getPages(cfg, { repo: repo });
+      }
+      throw e;
+    }
+  }
+
+  /* ── v1.3.0: 대형 코드베이스 — 파일 트리 검색 · 줄 범위 읽기 · 부분 수정 ── */
+  async function getTree(cfg, args) {
+    args = args || {};
+    var repo = repoArg(args.repo, cfg && cfg.repo);
+    var ref = String(args.ref || '').trim();
+    if (!ref) {
+      try { ref = (await api(cfg, '/repos/' + repo)).default_branch || 'main'; } catch (e) { ref = 'main'; }
+    }
+    var data = await api(cfg, '/repos/' + repo + '/git/trees/' + encodeURIComponent(ref) + '?recursive=1');
+    var entries = (data && Array.isArray(data.tree) ? data.tree : []).map(function (e) {
+      return {
+        path: e.path, type: e.type === 'tree' ? 'dir' : (e.type === 'commit' ? 'submodule' : 'file'),
+        size: e.size || 0, sha: e.sha || ''
+      };
+    });
+    return { ok: true, repo: repo, ref: ref, truncated: !!(data && data.truncated), total: entries.length, entries: entries };
+  }
+
+  var BINARY_EXT = /\.(png|jpe?g|gif|webp|ico|bmp|svg|woff2?|ttf|otf|eot|pdf|zip|gz|tgz|bz2|xz|7z|apk|aab|jar|class|dex|so|dylib|dll|exe|bin|mp3|mp4|m4a|mov|webm|wav|ogg|avi|mkv|psd|ai|heic)$/i;
+  var SKIP_DIR = /(^|\/)(node_modules|\.git|coverage|__pycache__|\.next|\.gradle|\.idea)(\/|$)/;
+
+  async function searchRepo(cfg, args) {
+    args = args || {};
+    var repo = repoArg(args.repo, cfg && cfg.repo);
+    var q = String(args.query || '').trim();
+    if (!q) throw new Error('검색어(query)가 필요해요.');
+    var ql = q.toLowerCase();
+    var maxResults = Math.max(1, Math.min(50, parseInt(args.max_results, 10) || 20));
+    var maxFiles = Math.max(1, Math.min(60, parseInt(args.max_files, 10) || 24));
+    var tree = await getTree(cfg, { repo: repo, ref: args.ref });
+    var blobs = tree.entries.filter(function (e) {
+      return e.type === 'file' && !SKIP_DIR.test(e.path) && !BINARY_EXT.test(e.path) && !/\.(min\.js|min\.css|map|lock)$/i.test(e.path);
+    });
+    var pathMatches = blobs.filter(function (e) { return e.path.toLowerCase().indexOf(ql) !== -1; })
+      .slice(0, Math.min(30, maxResults))
+      .map(function (e) { return { path: e.path, size: e.size }; });
+    // 경로가 일치하는 파일을 먼저, 그 다음 파일 이름순으로 최대 maxFiles 개만 내용 검색
+    var candidates = blobs.filter(function (e) { return !e.size || e.size <= 400000; });
+    candidates.sort(function (a, b) {
+      var am = a.path.toLowerCase().indexOf(ql) !== -1 ? 0 : 1;
+      var bm = b.path.toLowerCase().indexOf(ql) !== -1 ? 0 : 1;
+      return am - bm || a.path.localeCompare(b.path);
+    });
+    candidates = candidates.slice(0, maxFiles);
+    var matches = [];
+    var scanned = 0;
+    for (var i = 0; i < candidates.length && matches.length < maxResults; i++) {
+      var f = candidates[i];
+      var text = '';
+      try {
+        var rd = await readFile(cfg, { repo: repo, path: f.path, ref: args.ref });
+        text = rd.content || '';
+      } catch (e) { continue; }
+      scanned++;
+      var lines = text.split(/\r?\n/);
+      for (var ln = 0; ln < lines.length && matches.length < maxResults; ln++) {
+        if (lines[ln].toLowerCase().indexOf(ql) === -1) continue;
+        var snip = [];
+        for (var k = Math.max(0, ln - 1); k <= Math.min(lines.length - 1, ln + 1); k++) {
+          snip.push(lines[k].length > 240 ? lines[k].slice(0, 240) + '…' : lines[k]);
+        }
+        matches.push({
+          path: f.path, line: ln + 1,
+          text: lines[ln].length > 240 ? lines[ln].slice(0, 240) : lines[ln],
+          snippet: snip.join('\n')
+        });
+      }
+    }
+    return {
+      ok: true, repo: repo, query: q, tree_total: tree.total, truncated_tree: tree.truncated,
+      path_matches: pathMatches, matches: matches, scanned_files: scanned, candidates: candidates.length,
+      note: matches.length >= maxResults ? '결과가 max_results에서 잘렸어요. 검색어를 좁혀 보세요.' : ''
+    };
+  }
+
+  var MAX_RANGE_LINES = 400;
+  async function readFileRange(cfg, args) {
+    args = args || {};
+    var repo = repoArg(args.repo, cfg && cfg.repo);
+    var path = String(args.path || '').replace(/^\/+/, '').trim();
+    if (!path) throw new Error('읽을 파일 경로(path)가 필요해요.');
+    var rd = await readFile(cfg, { repo: repo, path: path, ref: args.ref });
+    var lines = String(rd.content || '').split(/\r?\n/);
+    var total = lines.length;
+    var start = parseInt(args.start_line, 10);
+    var end = parseInt(args.end_line, 10);
+    if (!isFinite(start) || start < 1) start = 1;
+    if (!isFinite(end) || end < start) end = Math.min(total, start + 199);
+    if (start > total) throw new Error('start_line ' + start + '이(가) 파일 전체 줄 수(' + total + ')보다 커요.');
+    if (end - start + 1 > MAX_RANGE_LINES) {
+      throw new Error('한 번에 최대 ' + MAX_RANGE_LINES + '줄까지 읽을 수 있어요 (요청 ' + (end - start + 1) + '줄). 범위를 나눠서 읽어 주세요.');
+    }
+    if (end > total) end = total;
+    var out = [];
+    for (var n = start; n <= end; n++) out.push(String(n).padStart(5, ' ') + ': ' + lines[n - 1]);
+    return {
+      ok: true, repo: repo, path: rd.path, sha: rd.sha, size: rd.size,
+      total_lines: total, start_line: start, end_line: end, truncated: !!rd.truncated,
+      text: out.join('\n')
+    };
+  }
+
+  /* 파일 전체에서 oldText 와 정확히 일치하는 곳이 딱 1곳일 때만 newText로 바꾼다 */
+  function applyExactPatch(content, oldText, newText) {
+    var src = String(content == null ? '' : content);
+    var oldT = String(oldText == null ? '' : oldText);
+    var newT = String(newText == null ? '' : newText);
+    if (!oldT.length) return { ok: false, error: 'old_text가 비어 있어요. 바꿀 부분을 정확히 적어 주세요.' };
+    var first = src.indexOf(oldT);
+    if (first === -1) return { ok: false, error: 'old_text를 파일에서 찾지 못했어요. gh_read_file로 현재 내용을 확인하고 띄어쓰기·줄바꿈까지 똑같이 적어 주세요.' };
+    if (src.indexOf(oldT, first + 1) !== -1) return { ok: false, error: 'old_text가 파일에 여러 곳 있어요. 주변 줄을 포함해 한 곳만 남게 더 길게 적어 주세요.' };
+    return { ok: true, content: src.slice(0, first) + newT + src.slice(first + oldT.length) };
+  }
+
   global.CS = global.CS || {};
   global.CS.github = {
     DEFAULT_API: DEFAULT_API,
@@ -450,6 +625,13 @@
     listArtifacts: listArtifacts,
     downloadArtifact: downloadArtifact,
     getRunLogs: getRunLogs,
+    createRepo: createRepo,
+    getPages: getPages,
+    enablePages: enablePages,
+    getTree: getTree,
+    searchRepo: searchRepo,
+    readFileRange: readFileRange,
+    applyExactPatch: applyExactPatch,
     utf8ToB64: utf8ToB64,
     b64ToUtf8: b64ToUtf8,
     summarizeLog: summarizeLog

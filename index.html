@@ -14,7 +14,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="apple-touch-icon" href="./icon-180.png">
 <link rel="icon" href="./icon-192.png">
-<link rel="stylesheet" href="./styles.css?v=1.2.0">
+<link rel="stylesheet" href="./styles.css?v=1.3.0">
 </head>
 <body>
 <div class="app" id="app">
@@ -66,13 +66,16 @@
       <button id="btnMedia" class="attach-btn" type="button" aria-label="Venice 이미지·영상 만들기" title="Venice 이미지 생성 · 편집 · 영상 (Private 모델)">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.7" cy="9.5" r="1.6"/><path d="M21 15.5l-4.6-4.6L7 20"/></svg>
       </button>
+      <button id="btnMic" class="attach-btn mic-btn" type="button" aria-label="음성 받아쓰기" title="음성 받아쓰기 (ko-KR)" aria-pressed="false">
+        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+      </button>
       <input id="imageInput" type="file" accept="image/*,video/mp4,video/quicktime,video/webm,video/*" multiple hidden>
       <textarea id="input" rows="1" placeholder="코딩 요청을 입력하세요" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" aria-label="메시지 입력"></textarea>
       <button id="btnSend" class="send-btn" type="button" aria-label="보내기" title="보내기">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
       </button>
     </div>
-    <div class="composer-foot" id="composerFoot">키는 이 브라우저에만 저장돼요 · v1.2.0</div>
+    <div class="composer-foot" id="composerFoot">키는 이 브라우저에만 저장돼요 · v1.3.0</div>
   </footer>
 </div>
 
@@ -166,6 +169,19 @@
         <input class="field" id="setDailyLimit" type="number" inputmode="decimal" min="0" step="0.01" placeholder="0.50">
         <div class="hint">응답 usage 토큰 × 모델별 추정 단가로 계산해요. 한도의 80%에서 경고, 100%에 도달하면 새 요청을 막아요.</div>
       </div>
+      <div class="sec" id="backupSec">
+        <div class="sec-title">백업 · 복원 (JSON · 키·토큰 제외)</div>
+        <label class="switch-row">
+          <input type="checkbox" id="setBackupUsage" checked>
+          <span>비용·사용량 기록도 함께 포함<small>대화 · 프로젝트 메모 · 시스템 프롬프트 · 프리셋/모델은 항상 포함돼요</small></span>
+        </label>
+        <div class="row wrap">
+          <button class="btn-ghost" id="btnBackupExport" type="button">백업 내보내기</button>
+          <button class="btn-ghost" id="btnBackupImport" type="button">백업 불러오기</button>
+          <input id="backupInput" type="file" accept=".json,application/json" hidden>
+        </div>
+        <div class="hint" id="backupHint">API 키와 GitHub 토큰(PAT)은 백업 파일에 절대 들어가지 않고, 불러와도 기존 키를 그대로 보존해요.</div>
+      </div>
       <div class="sec">
         <div class="sec-title">데이터</div>
         <div class="row">
@@ -175,7 +191,7 @@
       </div>
       <div class="sec">
         <div class="sec-title">정보</div>
-        <div class="about-row">Code Studio <b id="aboutVersion">v1.0.0</b> · 오프라인 캐시(PWA) · 자동 업데이트</div>
+        <div class="about-row">Code Studio <b id="aboutVersion">v1.3.0</b> · 오프라인 캐시(PWA) · 자동 업데이트</div>
         <div class="row"><button class="btn-ghost" id="btnCheckUpdate" type="button">업데이트 확인</button><span class="hint" id="updateStatus"></span></div>
       </div>
     </div>
@@ -201,6 +217,16 @@
       <button class="btn-ghost" id="ghRefreshRepos" type="button">불러오기</button>
     </div>
     <div class="gh-status hint" id="ghSheetStatus"></div>
+    <div class="gh-quick" id="ghQuick">
+      <button class="btn-ghost sm" id="btnNewApp" type="button">＋ 새 앱 만들기</button>
+      <button class="btn-ghost sm" id="btnGhPreview" type="button">▶ 미리보기</button>
+      <button class="btn-ghost sm" id="btnPagesCheck" type="button">Pages 상태 확인</button>
+      <button class="btn-ghost sm" id="btnGhWorkflowAdd" type="button">워크플로 추가</button>
+      <a class="link-inline" id="ghLiveLink" href="#" target="_blank" rel="noopener noreferrer" hidden>라이브 열기 ↗</a>
+      <a class="link-inline" id="ghCodespacesLink" href="#" target="_blank" rel="noopener noreferrer" hidden>Codespaces 열기 ↗</a>
+    </div>
+    <div class="hint gh-quick-status" id="ghPagesStatus"></div>
+    <div class="hint gh-quick-status" id="ghWorkflowStatus"></div>
     <details class="proj-notes">
       <summary>프로젝트 메모 · <span id="projRepoLabel">저장소를 선택하세요</span></summary>
       <textarea class="field" id="projectNotes" rows="3" spellcheck="false" placeholder="이 저장소에 대해 기억할 내용 (예: 빌드 명령, 규칙, 할 일)"></textarea>
@@ -410,12 +436,72 @@
   </section>
 </div>
 
+<!-- ═══════════ 새 앱 만들기 시트 (v1.3.0) ═══════════ -->
+<div class="overlay" id="newAppOverlay" hidden>
+  <div class="backdrop" data-close="newapp"></div>
+  <section class="sheet" role="dialog" aria-modal="true" aria-label="새 앱 만들기">
+    <div class="sheet-head">
+      <h2>새 앱 만들기</h2>
+      <button class="icon-btn sm" type="button" data-close="newapp" aria-label="닫기">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="sheet-body">
+      <div class="sec">
+        <label class="field-label" for="newAppName">앱 이름 (저장소 이름 · 영문·숫자·- _ .)</label>
+        <input class="field" id="newAppName" type="text" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="my-new-app">
+        <div class="field-label">유형</div>
+        <div class="chips" id="newAppTypeChips">
+          <button class="chip on" type="button" data-apptype="pwa">PWA 웹앱</button>
+          <button class="chip" type="button" data-apptype="apk">안드로이드 APK</button>
+        </div>
+        <div class="field-label">공개 범위</div>
+        <div class="chips" id="newAppVisChips">
+          <button class="chip on" type="button" data-appvis="public">공개</button>
+          <button class="chip" type="button" data-appvis="private">비공개</button>
+        </div>
+        <label class="field-label" for="newAppDesc">설명 (선택)</label>
+        <input class="field" id="newAppDesc" type="text" autocomplete="off" placeholder="무슨 앱인지 한 줄로">
+        <div class="hint" id="newAppWhat"></div>
+        <div class="newapp-steps" id="newAppSteps" hidden></div>
+        <div class="row end"><button class="btn-primary" id="btnCreateApp" type="button">저장소 만들고 시작하기</button></div>
+        <div class="hint" id="newAppStatus"></div>
+        <div class="newapp-result" id="newAppResult" hidden>
+          <a class="link-inline" id="newAppRepoLink" href="#" target="_blank" rel="noopener noreferrer">저장소 열기 ↗</a>
+          <a class="link-inline" id="newAppLiveLink" href="#" target="_blank" rel="noopener noreferrer" hidden>라이브 열기 ↗</a>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<!-- ═══════════ 인앱 미리보기 (iframe 샌드박스 · v1.3.0) ═══════════ -->
+<div class="overlay" id="previewOverlay" hidden>
+  <div class="backdrop" data-close="preview"></div>
+  <section class="modal preview-modal" role="dialog" aria-modal="true" aria-label="미리보기">
+    <div class="sheet-head">
+      <h2 id="previewTitle">미리보기</h2>
+      <div class="row">
+        <button class="btn-ghost sm" id="btnPreviewRefresh" type="button">새로고침</button>
+        <button class="icon-btn sm" type="button" data-close="preview" aria-label="닫기">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="preview-body">
+      <div class="hint" id="previewStatus"></div>
+      <iframe id="previewFrame" class="preview-frame" sandbox="allow-scripts" title="앱 미리보기"></iframe>
+    </div>
+  </section>
+</div>
+
 <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
 
-<script src="./presets.js?v=1.2.0"></script>
-<script src="./markdown.js?v=1.2.0"></script>
-<script src="./github.js?v=1.2.0"></script>
-<script src="./venice-media.js?v=1.2.0"></script>
-<script src="./app.js?v=1.2.0"></script>
+<script src="./presets.js?v=1.3.0"></script>
+<script src="./markdown.js?v=1.3.0"></script>
+<script src="./templates.js?v=1.3.0"></script>
+<script src="./github.js?v=1.3.0"></script>
+<script src="./venice-media.js?v=1.3.0"></script>
+<script src="./app.js?v=1.3.0"></script>
 </body>
 </html>

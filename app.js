@@ -1,7 +1,9 @@
-/* Code Studio v1.0.0 — 폰에서 GitHub 저장소를 읽고 고치고 커밋·Actions 로그까지 보는 AI 코딩 PWA
+/* Code Studio v1.3.0 — 폰에서 GitHub 저장소를 읽고 고치고 커밋·Actions 로그까지 보는 AI 코딩 PWA
  * - API 키·GitHub 토큰은 브라우저 localStorage에만 저장한다 (저장소·DOM·대화 기록에 남기지 않음)
  * - LLM은 OpenAI 호환 /chat/completions (스트리밍 + tools function calling)
- * - 도구 호출 결과를 모델에 되돌려 보내는 멀티턴 에이전트 루프 (최대 8라운드, 중간 중단 가능) */
+ * - 도구 호출 결과를 모델에 되돌려 보내는 멀티턴 에이전트 루프 (최대 8라운드, 중간 중단 가능)
+ * - v1.3.0: 새 앱 원클릭 생성(PWA/APK 템플릿) · Pages 상태/라이브 열기 · 워크플로 추가 · 백업/복원 ·
+ *   iframe 샌드박스 미리보기 · patch_file + Diff · ko-KR 음성 받아쓰기 · search_repo/read_file_range · Codespaces */
 (function () {
   'use strict';
 
@@ -175,7 +177,11 @@
       quote: null, queued: null, polling: false, abortPoll: false,
       imgBusy: false, editBusy: false, vidBusy: false
     },
-    gh: { tab: 'files', path: '', files: null, workflows: null, runs: null, loading: false, filesLoading: false, actionsLoading: false, error: '', currentFile: null, editing: false, commits: null }
+    gh: { tab: 'files', path: '', files: null, workflows: null, runs: null, loading: false, filesLoading: false, actionsLoading: false, error: '', currentFile: null, editing: false, commits: null },
+    newApp: { type: 'pwa', isPrivate: false, busy: false, result: null },
+    preview: { busy: false, inlined: [] },
+    voice: { rec: null, active: false, base: '' },
+    backupUsage: true
   };
 
   function saveSettings() {
@@ -321,7 +327,12 @@
       'btnImgGenerate', 'imgGenStatus', 'imgResult', 'editModel', 'imgEditInput', 'editPreview', 'imgEditPrompt', 'imgEditSafeOff',
       'btnImgEdit', 'imgEditStatus', 'imgEditResult',
       'vidModel', 'vidDuration', 'vidRes', 'vidAspect', 'vidAudio', 'vidAudioRow', 'vidImageWrap', 'vidImageInput', 'vidImagePreview',
-      'vidPrompt', 'btnVidQuote', 'vidQuoteBox', 'btnVidQueue', 'btnVidStop', 'vidStatus', 'vidResult'
+      'vidPrompt', 'btnVidQuote', 'vidQuoteBox', 'btnVidQueue', 'btnVidStop', 'vidStatus', 'vidResult',
+      'btnMic',
+      'btnBackupExport', 'btnBackupImport', 'backupInput', 'setBackupUsage', 'backupHint',
+      'btnNewApp', 'btnGhPreview', 'btnPagesCheck', 'btnGhWorkflowAdd', 'ghLiveLink', 'ghCodespacesLink', 'ghPagesStatus', 'ghWorkflowStatus',
+      'newAppOverlay', 'newAppName', 'newAppTypeChips', 'newAppVisChips', 'newAppDesc', 'newAppWhat', 'newAppSteps', 'btnCreateApp', 'newAppStatus', 'newAppResult', 'newAppRepoLink', 'newAppLiveLink',
+      'previewOverlay', 'previewTitle', 'previewStatus', 'previewFrame', 'btnPreviewRefresh'
     ].forEach(function (id) { el[id] = document.getElementById(id); });
   }
 
@@ -453,8 +464,64 @@
           }
         }
       }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'search_repo',
+        description: '저장소 전체 파일 트리에서 파일 경로와 텍스트 내용을 검색해 줄 번호·일치 줄·스니펫을 돌려준다. 큰 저장소에서 관련 코드를 찾을 때 먼저 쓴다.',
+        parameters: {
+          type: 'object',
+          properties: {
+            repo: { type: 'string', description: 'owner/name. 생략하면 선택한 저장소' },
+            query: { type: 'string', description: '찾을 단어·문자열 (파일 경로와 내용에서 대소문자 무시)' },
+            max_results: { type: 'integer', description: '최대 결과 수 (기본 20, 최대 50)' },
+            ref: { type: 'string', description: '브랜치·태그·커밋 SHA (선택)' }
+          },
+          required: ['query']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'read_file_range',
+        description: '파일의 지정한 줄 범위(start_line~end_line, 1부터, 한 번에 최대 400줄)만 발췌해 읽는다. 큰 파일을 통째로 읽지 않고 필요한 부분만 볼 때 쓴다.',
+        parameters: {
+          type: 'object',
+          properties: {
+            repo: { type: 'string', description: 'owner/name. 생략하면 선택한 저장소' },
+            path: { type: 'string', description: '파일 경로 (예: src/app.js)' },
+            start_line: { type: 'integer', description: '시작 줄 (1부터)' },
+            end_line: { type: 'integer', description: '끝 줄 (포함)' },
+            ref: { type: 'string', description: '브랜치·태그·커밋 SHA (선택)' }
+          },
+          required: ['path', 'start_line', 'end_line']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'patch_file',
+        description: '파일 일부만 부분 수정한다. old_text와 정확히 일치하는 부분이 파일 전체에서 딱 1곳일 때만 new_text로 바꿔 커밋한다(전체 덮어쓰기 없이 안전). 새 파일은 gh_write_file을 쓴다. 비밀값은 절대 넣지 않는다.',
+        parameters: {
+          type: 'object',
+          properties: {
+            repo: { type: 'string', description: 'owner/name. 생략하면 선택한 저장소' },
+            path: { type: 'string', description: '수정할 파일 경로' },
+            old_text: { type: 'string', description: '바꿀 부분의 현재 내용 (파일에서 정확히 1곳만 일치해야 함)' },
+            new_text: { type: 'string', description: '그 부분을 대신할 새 내용' },
+            message: { type: 'string', description: '커밋 메시지 한 줄 (생략하면 Update <path>)' },
+            branch: { type: 'string', description: '커밋할 브랜치 (생략하면 저장소 기본 브랜치)' }
+          },
+          required: ['path', 'old_text', 'new_text']
+        }
+      }
     }
   ];
+
+  var WRITE_TOOLS = { gh_write_file: true, patch_file: true };
 
   function toolLabel(name) {
     switch (name) {
@@ -464,15 +531,22 @@
       case 'gh_write_file': return '파일 커밋';
       case 'gh_list_workflows': return '워크플로 목록';
       case 'gh_get_run_logs': return 'Actions 빌드 로그';
+      case 'search_repo': return '저장소 검색';
+      case 'read_file_range': return '줄 범위 읽기';
+      case 'patch_file': return '부분 수정';
       default: return name || '도구';
     }
   }
 
   function targetFromArgs(name, args) {
     args = args || {};
-    if (name === 'gh_list_files' || name === 'gh_read_file' || name === 'gh_write_file') {
+    if (name === 'gh_list_files' || name === 'gh_read_file' || name === 'gh_write_file' || name === 'patch_file') {
       return (args.repo ? String(args.repo).split('/').pop() + '/' : '') + (args.path || '/');
     }
+    if (name === 'read_file_range') {
+      return (args.repo ? String(args.repo).split('/').pop() + '/' : '') + (args.path || '/') + (args.start_line ? ' L' + args.start_line + '–' + (args.end_line || '') : '');
+    }
+    if (name === 'search_repo') return args.query ? '“' + args.query + '”' : '';
     if (name === 'gh_get_run_logs') return args.run_id ? '#' + args.run_id : '최신 실행';
     if (name === 'gh_list_repos') return args.query ? '“' + args.query + '”' : '';
     return args.repo || '';
@@ -572,6 +646,32 @@
         });
         detailsText = lines.join('\n');
       }
+    } else if (name === 'search_repo') {
+      var pm = result.path_matches || [];
+      var mm = result.matches || [];
+      summary = '경로 ' + pm.length + ' · 내용 ' + mm.length + '곳 (파일 ' + (result.scanned_files || 0) + '개 검색)';
+      var sl = [];
+      if (pm.length) {
+        sl.push('경로 일치 (' + pm.length + '):');
+        pm.forEach(function (e) { sl.push('  📄 ' + e.path + (e.size != null ? ' · ' + fmtSize(e.size) : '')); });
+      }
+      if (mm.length) {
+        sl.push('내용 일치 (' + mm.length + '):');
+        mm.forEach(function (e) { sl.push('  ' + e.path + ':' + e.line + '  ' + e.text); });
+      }
+      if (!pm.length && !mm.length) sl.push('검색 결과가 없어요');
+      if (result.truncated_tree) sl.push('(트리가 커서 일부만 검색됐어요)');
+      if (result.note) sl.push(result.note);
+      detailsText = sl.join('\n');
+    } else if (name === 'read_file_range') {
+      target = (result.repo ? String(result.repo).split('/').pop() + '/' : '') + result.path + ' L' + result.start_line + '–' + result.end_line;
+      summary = '총 ' + result.total_lines + '줄 중 ' + (result.end_line - result.start_line + 1) + '줄' + (result.truncated ? ' · 앞부분만' : '');
+      detailsText = result.text || '';
+    } else if (name === 'patch_file') {
+      target = result.path;
+      summary = (result.created ? '새 파일 커밋 ' : '부분 수정 커밋 ') + String(result.commit || '').slice(0, 7) + ' · ' + result.branch;
+      detailsText = 'repo: ' + result.repo + '\npath: ' + result.path + '\nbranch: ' + result.branch + '\ncommit: ' + result.commit +
+        (result.html_url ? '\n' + result.html_url : '') + '\nmessage: ' + (args.message || '') + '\nold_text → new_text 치환 1곳';
     }
     var metaOut = { ok: true, blocked: false, label: toolLabel(name), target: target, summary: summary, detailsText: detailsText, diff: null };
     if (name === 'gh_get_run_logs' && result.found !== false && result.artifacts && result.artifacts.length) {
@@ -607,7 +707,40 @@
     if (name === 'gh_write_file') return CS.github.writeFile(cfg, args);
     if (name === 'gh_list_workflows') return CS.github.listWorkflows(cfg, args);
     if (name === 'gh_get_run_logs') return CS.github.getRunLogs(cfg, args);
+    if (name === 'search_repo') return CS.github.searchRepo(cfg, args);
+    if (name === 'read_file_range') return CS.github.readFileRange(cfg, args);
     throw new Error('알 수 없는 도구예요: ' + name);
+  }
+
+  /* patch_file 공통 처리: 현재 파일을 읽어 정확 일치 1곳을 치환한다 */
+  async function patchAndCommit(name, args) {
+    var pathP = String(args.path || '').replace(/^\/+/, '').trim();
+    if (!pathP) throw new Error('수정할 파일 경로(path)가 필요해요.');
+    if (typeof args.old_text !== 'string' || typeof args.new_text !== 'string') throw new Error('patch_file에는 old_text와 new_text 문자열이 필요해요.');
+    var cur;
+    try {
+      cur = await CS.github.readFile(ghCfg(), { repo: args.repo, path: pathP, ref: args.branch });
+    } catch (e) {
+      throw new Error('patch_file은 이미 있는 파일만 부분 수정할 수 있어요 (' + pathP + ' 읽기 실패: ' + ((e && e.message) ? e.message : e) + '). 새 파일은 gh_write_file을 써 주세요.');
+    }
+    var patched = CS.github.applyExactPatch(cur.content, args.old_text, args.new_text);
+    if (!patched.ok) throw new Error(patched.error);
+    var guard = scanSecret(patched.content);
+    if (guard) {
+      return {
+        blocked: true,
+        content: JSON.stringify({ ok: false, blocked: true, error: guard + ' 형태의 비밀값이 바뀐 내용에 들어 있어 커밋을 막았어요. 비밀값은 파일에 쓰지 마세요.' }),
+        meta: { ok: false, blocked: true, label: toolLabel(name), target: pathP, summary: '커밋 차단됨 · 비밀값 포함', detailsText: '바뀐 내용에 ' + guard + '이(가) 들어 있어 커밋을 막았어요.', diff: null }
+      };
+    }
+    var message = String(args.message || '').trim() || ('Update ' + pathP);
+    var wrArgs = { repo: args.repo, path: pathP, content: patched.content, message: message, branch: args.branch, sha: cur.sha };
+    var res = await CS.github.writeFile(ghCfg(), wrArgs);
+    var meta = buildMeta(name, { message: message }, res);
+    var st = CS.diffStats(cur.content, patched.content);
+    meta.diff = { old: cur.content, new: patched.content, added: st.added, removed: st.removed };
+    meta.summary = (res.created ? '새 파일 커밋 ' : '부분 수정 커밋 ') + String(res.commit || '').slice(0, 7) + ' · ' + res.branch + ' (+' + st.added + ' −' + st.removed + ')';
+    return { blocked: false, content: toToolContent(name, res), meta: meta };
   }
 
   function pushToolMessage(session, call, name, content, meta) {
@@ -646,6 +779,19 @@
           meta.diff = { old: oldContent, new: String(args.content), added: st.added, removed: st.removed };
           meta.summary += ' (+' + st.added + ' −' + st.removed + ')';
         }
+      } else if (name === 'patch_file') {
+        if (typeof args.old_text !== 'string' || typeof args.new_text !== 'string' || !String(args.path || '').trim()) {
+          throw new Error('patch_file에는 path, old_text, new_text가 필요해요.');
+        }
+        if (!state.settings.gh.pat) throw new Error('GitHub Personal Access Token이 없어요. 설정에서 먼저 넣어 주세요.');
+        var guardP0 = scanSecret(args.new_text);
+        if (guardP0) {
+          content = JSON.stringify({ ok: false, blocked: true, error: guardP0 + ' 형태의 비밀값이 내용에 들어 있어 커밋을 막았어요. 비밀값은 파일에 쓰지 마세요.' });
+          meta = { ok: false, blocked: true, label: toolLabel(name), target: args.path || '', summary: '커밋 차단됨 · 비밀값 포함', detailsText: '내용에 ' + guardP0 + '이(가) 들어 있어 커밋을 막았어요.', diff: null };
+        } else {
+          var patchOut = await patchAndCommit(name, args);
+          content = patchOut.content; meta = patchOut.meta;
+        }
       } else {
         var result = await callTool(name, args);
         content = toToolContent(name, result);
@@ -663,9 +809,36 @@
 
   /* 쓰기 전 확인: pending 카드를 띄우고 루프를 잠시 멈춘다 */
   async function preparePending(session, call) {
+    var name = call.function && call.function.name;
     var args = safeParse(call.function && call.function.arguments);
-    if (!args || typeof args !== 'object' || typeof args.path !== 'string' || !args.path.trim() || typeof args.content !== 'string') return false;
+    if (!args || typeof args !== 'object' || typeof args.path !== 'string' || !args.path.trim()) return false;
     if (!state.settings.gh.pat) return false;
+    if (name === 'patch_file') {
+      if (typeof args.old_text !== 'string' || typeof args.new_text !== 'string') return false;
+      // 비밀값이 들어 있으면 승인 카드 없이 executeToolCall의 차단 카드로 보낸다
+      if (scanSecret(args.new_text)) return false;
+      el.statusLine.textContent = '바뀐 내용을 준비하는 중…';
+      el.statusLine.hidden = false;
+      var oldP = null, shaP = '';
+      try {
+        var curP = await CS.github.readFile(ghCfg(), { repo: args.repo, path: args.path, ref: args.branch });
+        oldP = curP.content; shaP = curP.sha || '';
+      } catch (e) { oldP = null; }
+      el.statusLine.hidden = true;
+      if (oldP == null) return false; // executeToolCall이 오류 카드로 안내한다
+      var patchedP = CS.github.applyExactPatch(oldP, args.old_text, args.new_text);
+      if (!patchedP.ok) return false; // 오류 카드로 모델에 되돌려 준다
+      if (scanSecret(patchedP.content)) return false;
+      var norm = {
+        repo: args.repo, path: args.path, branch: args.branch, sha: shaP, content: patchedP.content,
+        message: String(args.message || '').trim() || ('Update ' + args.path), _patch: true,
+        old_text: args.old_text, new_text: args.new_text
+      };
+      session.pending = { id: uid(), tool_call_id: call.id, call: call, args: norm, oldContent: oldP, exists: true, createdAt: Date.now() };
+      session.updatedAt = Date.now();
+      return true;
+    }
+    if (typeof args.content !== 'string') return false;
     // 비밀값이 들어 있으면 승인 카드도 띄우지 않고 바로 차단 경로로 보낸다
     if (scanSecret(args.content)) return false;
     el.statusLine.textContent = '변경 내용을 준비하는 중…';
@@ -995,10 +1168,11 @@
 
       if (!msg.tool_calls || !msg.tool_calls.length) return;
 
-      // 쓰기 전 확인 옵션: gh_write_file 호출이 있으면 승인 대기
+      // 쓰기 전 확인 옵션: gh_write_file · patch_file 호출이 있으면 승인 대기
       var writeCall = null;
       for (var w = 0; w < msg.tool_calls.length; w++) {
-        if (msg.tool_calls[w].function && msg.tool_calls[w].function.name === 'gh_write_file') { writeCall = msg.tool_calls[w]; break; }
+        var wname = msg.tool_calls[w].function && msg.tool_calls[w].function.name;
+        if (WRITE_TOOLS[wname]) { writeCall = msg.tool_calls[w]; break; }
       }
       if (state.settings.gh.confirmWrite && writeCall) {
         var paused = await preparePending(session, writeCall);
@@ -1096,7 +1270,7 @@
     session.pending = null;
     pushToolMessage(session, p.call, 'gh_write_file',
       JSON.stringify({ ok: false, cancelled: true, error: '사용자가 커밋을 취소했어요.' }),
-      { ok: false, blocked: false, label: toolLabel('gh_write_file'), target: p.args.path || '', summary: '사용자가 커밋을 취소했어요', detailsText: '사용자가 커밋을 취소했어요.', diff: null });
+      { ok: false, blocked: false, label: toolLabel(p.call && p.call.function && p.call.function.name), target: p.args.path || '', summary: '사용자가 커밋을 취소했어요', detailsText: '사용자가 커밋을 취소했어요.', diff: null });
     saveSessions();
     renderMessages();
     scrollToBottomIfNeeded();
@@ -1280,7 +1454,7 @@
       '<div class="pending-title">커밋 전 확인</div>' +
       '<div class="pending-meta">' +
       '<div><span class="k">repo</span> <b>' + esc(args.repo || state.settings.gh.repo || '') + '</b></div>' +
-      '<div><span class="k">path</span> <b>' + esc(args.path || '') + '</b>' + (p.exists ? '' : ' <span class="pill">새 파일</span>') + '</div>' +
+      '<div><span class="k">path</span> <b>' + esc(args.path || '') + '</b>' + (args._patch ? ' <span class="pill">부분 수정</span>' : (p.exists ? '' : ' <span class="pill">새 파일</span>')) + '</div>' +
       '<div><span class="k">branch</span> <b>' + esc(args.branch || state.settings.gh.branch || '기본 브랜치') + '</b></div>' +
       '<div><span class="k">message</span> ' + esc(args.message || '(메시지 없음)') + '</div>' +
       '<div class="diff-stats"><span class="add">+' + stats.added + '</span> <span class="del">−' + stats.removed + '</span> · ' + fmtSize(new TextEncoder().encode(String(args.content || '')).length) + '</div>' +
@@ -1340,7 +1514,7 @@
       var hasDetails = (meta2.detailsText != null && meta2.detailsText !== '') || hasDiff;
       if (meta2.artifacts && meta2.artifacts.length) html += artifactsHtml(meta2.artifacts, null);
       if (hasDetails) {
-        var togLabel = name === 'gh_read_file' ? '파일 내용 보기' : (name === 'gh_write_file' && hasDiff ? 'diff · 자세히' : '자세히');
+        var togLabel = name === 'gh_read_file' ? '파일 내용 보기' : ((name === 'gh_write_file' || name === 'patch_file') && hasDiff ? 'diff · 자세히' : '자세히');
         html += '<button type="button" class="tool-toggle" data-action="toggle-details" data-label="' + esc(togLabel) + '">' + esc(togLabel) + '</button>' +
           '<div class="tool-details" hidden>';
         if (hasDiff) html += '<div class="diff-wrap">' + CS.diffLines(meta2.diff.old, meta2.diff.new, 140) + '</div>';
@@ -1539,8 +1713,9 @@
     el.costToday.textContent = fmtUsd(state.usage.todayUsd);
     el.costTotal.textContent = fmtUsd(state.usage.totalUsd);
     el.costSession.textContent = fmtUsd(sessionCost(currentSession()));
-    el.setDailyLimit.value = String(Number(s.dailyLimitUsd) || 0);
+    if (el.setDailyLimit) el.setDailyLimit.value = String(Number(s.dailyLimitUsd) || 0);
     el.aboutVersion.textContent = 'v' + CS.APP_VERSION;
+    if (el.setBackupUsage) el.setBackupUsage.checked = state.backupUsage !== false;
   }
 
   function flashSaved() {
@@ -1585,6 +1760,10 @@
     renderRepoSelects();
     el.ghSheetStatus.textContent = ghStatusText();
     var repo = state.settings.gh.repo || '';
+    if (el.ghCodespacesLink) {
+      el.ghCodespacesLink.href = repo ? ('https://codespaces.new/' + repo) : '#';
+      el.ghCodespacesLink.hidden = !repo;
+    }
     el.projRepoLabel.textContent = repo || '저장소를 선택하세요';
     if (el.projectNotes) {
       if (document.activeElement !== el.projectNotes) el.projectNotes.value = repo ? projectNotes(repo) : '';
@@ -1880,13 +2059,20 @@
     if (!$$('.overlay:not([hidden])').length) document.body.classList.remove('no-scroll');
   }
   function closeAllOverlays() {
-    ['settingsOverlay', 'githubOverlay', 'historyOverlay', 'fileOverlay', 'logOverlay', 'commitsOverlay', 'mediaOverlay', 'updateOverlay'].forEach(closeOverlay);
+    ['settingsOverlay', 'githubOverlay', 'historyOverlay', 'fileOverlay', 'logOverlay', 'commitsOverlay', 'mediaOverlay', 'updateOverlay', 'newAppOverlay', 'previewOverlay'].forEach(closeOverlay);
+  }
+
+  function resetPagesUi() {
+    if (el.ghPagesStatus) el.ghPagesStatus.textContent = '';
+    if (el.ghWorkflowStatus) el.ghWorkflowStatus.textContent = '';
+    if (el.ghLiveLink) { el.ghLiveLink.hidden = true; el.ghLiveLink.href = '#'; }
   }
 
   function openSettings() {
     renderSettings();
     clearHintReset();
     el.repoLoadHint.textContent = '';
+    if (el.backupHint) el.backupHint.textContent = 'API 키와 GitHub 토큰(PAT)은 백업 파일에 절대 들어가지 않고, 불러와도 기존 키를 그대로 보존해요.';
     openOverlay('settingsOverlay');
   }
   function openGithub() {
@@ -2365,6 +2551,520 @@
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
   }
 
+  /* ────────────────────────────── v1.3.0: 새 앱 만들기 · Pages · 워크플로 · 미리보기 · 백업 · 음성 ────────────────────────────── */
+  function newAppWhatText() {
+    if (state.newApp.type === 'apk') {
+      return '만들어지는 파일: README.md · .gitignore · .github/workflows/build-apk-drive.yml(고정 서명키 + Google Drive 업로드 템플릿) · Android WebView 시작 프로젝트(app/ · settings.gradle.kts · build.gradle.kts · gradle.properties)';
+    }
+    return '만들어지는 파일: index.html · styles.css · app.js(열면 자동 업데이트 포함) · manifest.webmanifest · sw.js(skipWaiting · clients.claim) · icon.svg · README.md · .gitignore — GitHub Pages 자동 활성화를 시도해요';
+  }
+
+  function renderNewAppUi() {
+    $$('#newAppTypeChips [data-apptype]').forEach(function (b) { b.classList.toggle('on', b.getAttribute('data-apptype') === state.newApp.type); });
+    $$('#newAppVisChips [data-appvis]').forEach(function (b) { b.classList.toggle('on', b.getAttribute('data-appvis') === (state.newApp.isPrivate ? 'private' : 'public')); });
+    if (el.newAppWhat) el.newAppWhat.textContent = newAppWhatText();
+  }
+
+  function renderNewAppSteps() {
+    if (!el.newAppSteps) return;
+    var steps = state.newApp.steps || [];
+    el.newAppSteps.hidden = !steps.length;
+    el.newAppSteps.innerHTML = steps.map(function (s) {
+      var mark = s.state === 'ok' ? '✓' : (s.state === 'warn' ? '!' : '…');
+      return '<div class="newapp-step ' + esc(s.state) + '"><span class="st">' + mark + '</span><span>' + esc(s.text) + '</span></div>';
+    }).join('');
+  }
+  function newAppStep(text, st) {
+    if (!state.newApp.steps) state.newApp.steps = [];
+    state.newApp.steps.push({ text: text, state: st || 'run' });
+    renderNewAppSteps();
+    return state.newApp.steps.length - 1;
+  }
+  function setNewAppStep(idx, st) {
+    if (state.newApp.steps && state.newApp.steps[idx]) { state.newApp.steps[idx].state = st; renderNewAppSteps(); }
+  }
+
+  function openNewApp() {
+    state.newApp = { type: 'pwa', isPrivate: false, busy: false, result: null, steps: [] };
+    el.newAppName.value = '';
+    el.newAppDesc.value = '';
+    el.newAppStatus.textContent = '';
+    el.newAppResult.hidden = true;
+    el.newAppLiveLink.hidden = true;
+    el.newAppRepoLink.href = '#';
+    el.btnCreateApp.disabled = false;
+    renderNewAppUi();
+    renderNewAppSteps();
+    openOverlay('newAppOverlay');
+  }
+
+  async function createNewApp() {
+    if (state.newApp.busy) return;
+    var name = String(el.newAppName.value || '').trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(name)) {
+      el.newAppStatus.textContent = '앱 이름은 영문·숫자로 시작하고 영문·숫자·- _ . 만 쓸 수 있어요 (100자 이내).';
+      return;
+    }
+    if (!state.settings.gh.pat) {
+      el.newAppStatus.textContent = 'GitHub 토큰이 없어요. 설정에서 Personal Access Token을 먼저 넣어 주세요.';
+      return;
+    }
+    var type = state.newApp.type;
+    var isPrivate = !!state.newApp.isPrivate;
+    var desc = String(el.newAppDesc.value || '').trim();
+    state.newApp.busy = true; state.newApp.steps = []; state.newApp.result = null;
+    el.btnCreateApp.disabled = true; el.newAppResult.hidden = true; el.newAppLiveLink.hidden = true;
+    el.newAppStatus.textContent = '만드는 중…';
+    renderNewAppSteps();
+    try {
+      var iRepo = newAppStep('저장소 만들기 (POST /user/repos) · ' + name);
+      var repo = await CS.github.createRepo(ghCfg(), { name: name, isPrivate: isPrivate, description: desc });
+      setNewAppStep(iRepo, 'ok');
+
+      var files = CS.templates.build(type, repo.full_name, desc);
+      for (var i = 0; i < files.length; i++) {
+        var iFile = newAppStep('파일 커밋 ' + (i + 1) + '/' + files.length + ' · ' + files[i].path);
+        await CS.github.writeFile(ghCfg(), {
+          repo: repo.full_name, path: files[i].path, content: files[i].content,
+          message: 'init: ' + files[i].path + ' (Code Studio v1.3.0 ' + (type === 'apk' ? 'APK' : 'PWA') + ' 템플릿)'
+        });
+        setNewAppStep(iFile, 'ok');
+      }
+
+      // 목록에 추가하고 이 저장소를 선택한다
+      var exists = (state.settings.gh.repos || []).some(function (r) { return r.full_name === repo.full_name; });
+      if (!exists) (state.settings.gh.repos = state.settings.gh.repos || []).unshift({ full_name: repo.full_name, private: !!repo.private, default_branch: repo.default_branch || 'main' });
+      state.settings.gh.repo = repo.full_name;
+      saveSettings();
+      renderRepoSelects();
+      resetPagesUi();
+      state.gh.files = null; state.gh.workflows = null; state.gh.runs = null; state.gh.path = '';
+      var s0 = currentSession();
+      if (s0 && !s0.messages.length) s0.repo = repo.full_name;
+
+      state.newApp.result = { repo: repo.full_name, html_url: repo.html_url || ('https://github.com/' + repo.full_name), type: type, liveUrl: '' };
+      el.newAppRepoLink.href = state.newApp.result.html_url;
+      el.newAppResult.hidden = false;
+      var summary = '저장소 완성 · ' + repo.full_name + ' · 파일 ' + files.length + '개 커밋';
+
+      if (type === 'pwa') {
+        var iPages = newAppStep('GitHub Pages 활성화 시도 (POST /repos/' + repo.full_name + '/pages)');
+        try {
+          var pg = await CS.github.enablePages(ghCfg(), { repo: repo.full_name, branch: repo.default_branch || 'main' });
+          setNewAppStep(iPages, 'ok');
+          var live = pg.url || ('https://' + repo.full_name.split('/')[0] + '.github.io/' + name + '/');
+          state.newApp.result.liveUrl = live;
+          el.newAppLiveLink.href = live;
+          el.newAppLiveLink.hidden = false;
+          el.newAppStatus.textContent = summary + ' · Pages 활성화됨. 첫 배포는 1~2분 걸려요 — GitHub 시트의 “Pages 상태 확인”을 눌러 보세요.';
+        } catch (e2) {
+          setNewAppStep(iPages, 'warn');
+          el.newAppStatus.textContent = summary + ' · Pages 자동 활성화는 실패했어요(' + ((e2 && e2.message) ? e2.message : e2) + '). 저장소 Settings › Pages에서 Branch를 main / (root)로 직접 켜 주세요. 앱은 그대로 만들어졌어요.';
+        }
+      } else {
+        el.newAppStatus.textContent = summary + ' · APK 고정 서명키 + Google Drive 업로드 워크플로(.github/workflows/build-apk-drive.yml)와 Android 시작 프로젝트가 들어 있어요. 저장소 Secrets에 RELEASE_* / GDRIVE_SA_JSON, Variables에 GDRIVE_FOLDER_ID를 넣으면 돼요.';
+      }
+      renderGithubSheet();
+      if (state.gh.tab === 'files') ghLoadFiles('');
+    } catch (e) {
+      el.newAppStatus.textContent = '실패: ' + ((e && e.message) ? e.message : e);
+    }
+    state.newApp.busy = false;
+    el.btnCreateApp.disabled = false;
+  }
+
+  async function checkPagesStatus() {
+    var repo = state.settings.gh.repo;
+    if (!repo || !state.settings.gh.pat) {
+      el.ghPagesStatus.textContent = '저장소와 GitHub 토큰을 먼저 설정해 주세요.';
+      return;
+    }
+    el.ghPagesStatus.textContent = 'Pages 상태 확인 중…';
+    el.ghLiveLink.hidden = true;
+    try {
+      var res = await CS.github.getPages(ghCfg(), { repo: repo });
+      if (!res.enabled) {
+        el.ghPagesStatus.textContent = 'Pages가 아직 활성화되지 않았어요. 저장소 Settings › Pages에서 Branch를 main / (root)로 켜거나, PWA로 “새 앱 만들기”를 해 보세요.';
+        return;
+      }
+      var url = res.url || '';
+      if (url) { el.ghLiveLink.href = url; el.ghLiveLink.hidden = false; }
+      var httpInfo = '';
+      if (url) {
+        try {
+          var r = await fetch(url, { method: 'GET', cache: 'no-store' });
+          httpInfo = r.ok ? (' · 라이브 응답 HTTP ' + r.status) : (' · 라이브 응답 HTTP ' + r.status + ' (아직 배포 중일 수 있어요)');
+        } catch (e) {
+          httpInfo = ' · 라이브 URL 응답 확인 실패 (배포 중이거나 네트워크 문제)';
+        }
+      }
+      el.ghPagesStatus.textContent = 'Pages 활성화됨' + (res.status ? ' · 상태 ' + res.status : '') + httpInfo + ' · ' + url;
+    } catch (e) {
+      el.ghPagesStatus.textContent = 'Pages 상태 확인 실패: ' + ((e && e.message) ? e.message : e);
+    }
+  }
+
+  async function addWorkflowToRepo() {
+    var repo = state.settings.gh.repo;
+    if (!repo || !state.settings.gh.pat) {
+      el.ghWorkflowStatus.textContent = '저장소와 GitHub 토큰을 먼저 설정해 주세요.';
+      return;
+    }
+    var appName = repo.split('/').pop();
+    el.ghWorkflowStatus.textContent = '워크플로 커밋 중… (.github/workflows/build-apk-drive.yml)';
+    try {
+      var res = await CS.github.writeFile(ghCfg(), {
+        repo: repo, path: '.github/workflows/build-apk-drive.yml', content: CS.templates.workflow(appName),
+        message: 'ci: add APK build + Drive upload workflow (fixed signing key)', branch: state.settings.gh.branch || undefined
+      });
+      el.ghWorkflowStatus.textContent = '워크플로 추가 완료 · .github/workflows/build-apk-drive.yml · 커밋 ' + String(res.commit || '').slice(0, 7) + ' · ' + res.branch;
+      toast('워크플로 추가 완료 · ' + appName);
+      state.gh.files = null;
+      if (state.gh.tab === 'files' && !state.gh.filesLoading) ghLoadFiles(state.gh.path);
+    } catch (e) {
+      el.ghWorkflowStatus.textContent = '워크플로 추가 실패: ' + ((e && e.message) ? e.message : e);
+    }
+  }
+
+  /* ── 인앱 즉시 미리보기 (iframe 샌드박스) ── */
+  var PREVIEW_GUARD = '<script>(function(){try{if(navigator.serviceWorker&&navigator.serviceWorker.register){navigator.serviceWorker.register=function(){return Promise.resolve({update:function(){return Promise.resolve();}});};}}catch(e){}})();<\/script>';
+
+  function previewPathOf(ref) {
+    return String(ref || '').split('#')[0].split('?')[0].replace(/^\.\//, '').replace(/^\//, '');
+  }
+
+  async function buildPreviewSrcdoc(repo, html) {
+    var out = String(html == null ? '' : html);
+    var inlined = [];
+    // 매니페스트·아이콘 링크는 불투명(opaque) 출처의 srcdoc 안에서 의미가 없고 오류만 내므로 뺀다
+    out = out.replace(/<link\b[^>]*\brel=["']?(?:manifest|icon|apple-touch-icon|mask-icon)["']?[^>]*>/gi, '');
+    // 상대경로 CSS를 <style>로 합치기
+    var linkTags = out.match(/<link\b[^>]*>/gi) || [];
+    for (var i = 0; i < linkTags.length; i++) {
+      var tag = linkTags[i];
+      if (!/\brel=["']?stylesheet/i.test(tag)) continue;
+      var hm = /\bhref=["']([^"']+)["']/i.exec(tag);
+      if (!hm) continue;
+      var href = hm[1];
+      if (/^(https?:)?\/\//i.test(href) || /^data:/i.test(href)) continue;
+      var cssPath = previewPathOf(href);
+      if (!cssPath) continue;
+      try {
+        var cr = await CS.github.readFile(ghCfg(), { repo: repo, path: cssPath, ref: state.settings.gh.branch || undefined });
+        var cssText = String(cr.content || '').replace(/<\/style/gi, '<\\/style');
+        var styleTag = '<style data-src="' + esc(cssPath) + '">\n' + cssText + '\n</style>';
+        out = out.replace(tag, function () { return styleTag; });
+        inlined.push(cssPath);
+      } catch (e) {
+        var missCss = '<!-- 미리보기: ' + cssPath + ' 불러오기 실패 -->';
+        out = out.replace(tag, function () { return missCss; });
+      }
+    }
+    // 상대경로 JS를 인라인 <script>로 합치기
+    var scriptRe = /<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>\s*<\/script>/gi;
+    var scriptTags = [];
+    var sm;
+    while ((sm = scriptRe.exec(out)) !== null) scriptTags.push({ tag: sm[0], src: sm[1] });
+    for (var j = 0; j < scriptTags.length; j++) {
+      var src = scriptTags[j].src;
+      if (/^(https?:)?\/\//i.test(src) || /^data:/i.test(src)) continue;
+      var jsPath = previewPathOf(src);
+      if (!jsPath) continue;
+      try {
+        var jr = await CS.github.readFile(ghCfg(), { repo: repo, path: jsPath, ref: state.settings.gh.branch || undefined });
+        var jsText = String(jr.content || '').replace(/<\/script/gi, '<\\/script');
+        var scriptTag = '<script data-src="' + esc(jsPath) + '">\n' + jsText + '\n<' + '/script>';
+        out = out.replace(scriptTags[j].tag, function () { return scriptTag; });
+        inlined.push(jsPath);
+      } catch (e2) {
+        var missJs = '<!-- 미리보기: ' + jsPath + ' 불러오기 실패 -->';
+        out = out.replace(scriptTags[j].tag, function () { return missJs; });
+      }
+    }
+    // 서비스 워커 등록은 불투명 출처에서 실패하므로 미리보기에서는 조용한 스텁으로 막는다
+    if (/<head[^>]*>/i.test(out)) out = out.replace(/<head([^>]*)>/i, function (m, a) { return '<head' + a + '>' + PREVIEW_GUARD; });
+    else out = PREVIEW_GUARD + out;
+    return { srcdoc: out, inlined: inlined };
+  }
+
+  async function openPreview() {
+    var repo = state.settings.gh.repo || '';
+    el.previewTitle.textContent = '미리보기' + (repo ? ' · ' + repo.split('/').pop() : '');
+    el.previewStatus.textContent = '불러오는 중…';
+    el.previewFrame.removeAttribute('srcdoc');
+    state.preview.inlined = [];
+    openOverlay('previewOverlay');
+    if (!repo || !state.settings.gh.pat) {
+      el.previewStatus.textContent = '저장소와 GitHub 토큰을 먼저 설정해 주세요.';
+      return;
+    }
+    try {
+      var idx = null;
+      try {
+        idx = await CS.github.readFile(ghCfg(), { repo: repo, path: 'index.html', ref: state.settings.gh.branch || undefined });
+      } catch (e) { idx = null; }
+      if (!idx) {
+        el.previewStatus.textContent = '이 저장소 루트에 index.html이 없어요. 미리볼 페이지가 없습니다.';
+        return;
+      }
+      var built = await buildPreviewSrcdoc(repo, idx.content);
+      state.preview.inlined = built.inlined;
+      el.previewFrame.setAttribute('sandbox', 'allow-scripts');
+      el.previewFrame.srcdoc = built.srcdoc;
+      el.previewStatus.textContent = 'index.html 즉시 미리보기 (sandbox=allow-scripts · 배포 불필요)' + (built.inlined.length ? ' · 합친 파일: ' + built.inlined.join(', ') : ' · 인라인 CSS/JS만 사용');
+    } catch (e) {
+      el.previewStatus.textContent = '미리보기 실패: ' + ((e && e.message) ? e.message : e);
+    }
+  }
+
+  /* ── 백업 / 복원 (JSON · 키·토큰 제외) ── */
+  var BACKUP_KIND = 'code-studio-backup';
+  var TOKEN_PATTERNS = [/gh[pousr]_[A-Za-z0-9]{20,}/g, /github_pat_[A-Za-z0-9_]{20,}/g, /sk-[A-Za-z0-9_-]{24,}/g, /vapi-[A-Za-z0-9_-]{12,}/g];
+
+  function redactString(s) {
+    var out = String(s == null ? '' : s);
+    var secrets = [];
+    CS.PRESET_ORDER.forEach(function (k) { var v = String(state.settings.apiKeys[k] || '').trim(); if (v.length >= 8) secrets.push(v); });
+    var pat = String(state.settings.gh.pat || '').trim();
+    if (pat.length >= 8) secrets.push(pat);
+    secrets.forEach(function (sec) { if (out.indexOf(sec) !== -1) out = out.split(sec).join('[REDACTED]'); });
+    TOKEN_PATTERNS.forEach(function (re) { out = out.replace(re, '[REDACTED]'); });
+    return out;
+  }
+  function redactDeep(v) {
+    if (typeof v === 'string') return redactString(v);
+    if (Array.isArray(v)) return v.map(redactDeep);
+    if (v && typeof v === 'object') {
+      var o = {};
+      Object.keys(v).forEach(function (k) { o[k] = redactDeep(v[k]); });
+      return o;
+    }
+    return v;
+  }
+
+  function buildBackup() {
+    var s = state.settings;
+    var backup = {
+      app: 'Code Studio',
+      kind: BACKUP_KIND,
+      version: CS.APP_VERSION,
+      exportedAt: new Date().toISOString(),
+      settings: {
+        preset: s.preset,
+        models: JSON.parse(JSON.stringify(s.models || {})),
+        baseUrlOverrides: JSON.parse(JSON.stringify(s.baseUrlOverrides || {})),
+        customBaseUrl: s.customBaseUrl || '',
+        systemPrompt: s.systemPrompt,
+        veniceNoSystemPrompt: s.veniceNoSystemPrompt !== false,
+        veniceMaxTokens: s.veniceMaxTokens,
+        dailyLimitUsd: s.dailyLimitUsd,
+        autoFix: s.autoFix !== false,
+        gh: { repo: s.gh.repo || '', branch: s.gh.branch || '', confirmWrite: !!s.gh.confirmWrite, apiBase: s.gh.apiBase || 'https://api.github.com' }
+      },
+      projects: JSON.parse(JSON.stringify(state.projects || {})),
+      sessions: JSON.parse(JSON.stringify(state.sessions || []))
+    };
+    if (state.backupUsage !== false) backup.usage = JSON.parse(JSON.stringify(state.usage || {}));
+    return redactDeep(backup);
+  }
+
+  function exportBackup() {
+    var backup = buildBackup();
+    var json = JSON.stringify(backup, null, 2);
+    var blob = new Blob([json], { type: 'application/json' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    var d = new Date();
+    var stamp = d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0') + '-' + String(d.getHours()).padStart(2, '0') + String(d.getMinutes()).padStart(2, '0');
+    a.href = url;
+    a.download = 'code-studio-backup-' + stamp + '.json';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { try { URL.revokeObjectURL(url); } catch (e) {} }, 2000);
+    el.backupHint.textContent = '백업 파일 저장 완료 · 대화 ' + backup.sessions.length + '개 · 프로젝트 메모 ' + Object.keys(backup.projects || {}).length + '개 · API 키/PAT는 포함되지 않았어요';
+    toast('백업 내보내기 완료');
+    return backup;
+  }
+
+  var IMPORT_MSG_KEYS = ['role', 'content', 'mid', 'ts', 'tool_calls', 'tool_call_id', 'name', 'meta', 'model', 'usage', 'images', 'imagesCount', 'imagesDropped', 'videoNote', 'aborted', 'error'];
+  function normalizeImportedSessions(list) {
+    var out = [];
+    var now = Date.now();
+    (list || []).forEach(function (s, si) {
+      if (!s || typeof s !== 'object' || Array.isArray(s) || !Array.isArray(s.messages)) return;
+      var msgs = [];
+      s.messages.forEach(function (m) {
+        if (!m || typeof m !== 'object' || typeof m.role !== 'string') return;
+        if (['user', 'assistant', 'tool', 'note'].indexOf(m.role) === -1) return;
+        var n = {};
+        IMPORT_MSG_KEYS.forEach(function (k) { if (m[k] !== undefined) n[k] = JSON.parse(JSON.stringify(m[k])); });
+        if (typeof n.content !== 'string' && n.content != null) n.content = String(n.content);
+        if (n.role === 'user' || n.role === 'assistant' || n.role === 'note') n.content = n.content || '';
+        msgs.push(n);
+      });
+      out.push({
+        id: (typeof s.id === 'string' && s.id) ? s.id : ('imp_' + now.toString(36) + '_' + si),
+        title: String(s.title || '가져온 대화').replace(/\s+/g, ' ').slice(0, 60),
+        createdAt: Number(s.createdAt) || now,
+        updatedAt: Number(s.updatedAt) || now,
+        repo: typeof s.repo === 'string' ? s.repo : '',
+        messages: msgs,
+        pending: null
+      });
+    });
+    return out;
+  }
+
+  function importBackupObject(obj) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj) || (obj.kind !== BACKUP_KIND && !obj.settings && !obj.sessions)) {
+      throw new Error('Code Studio 백업 파일이 아니에요 (kind: ' + BACKUP_KIND + ')');
+    }
+    var s = (obj.settings && typeof obj.settings === 'object') ? obj.settings : {};
+    var cur = state.settings;
+    // 키·PAT는 절대 읽지도 쓰지도 않는다 — 기존 값 보존
+    if (s.preset && CS.PRESETS[s.preset]) cur.preset = s.preset;
+    if (s.models && typeof s.models === 'object') {
+      CS.PRESET_ORDER.forEach(function (k) { if (typeof s.models[k] === 'string') cur.models[k] = s.models[k]; });
+    }
+    if (s.baseUrlOverrides && typeof s.baseUrlOverrides === 'object') {
+      cur.baseUrlOverrides = {};
+      CS.PRESET_ORDER.forEach(function (k) { if (typeof s.baseUrlOverrides[k] === 'string' && s.baseUrlOverrides[k].trim()) cur.baseUrlOverrides[k] = s.baseUrlOverrides[k]; });
+    }
+    if (typeof s.customBaseUrl === 'string') cur.customBaseUrl = s.customBaseUrl;
+    if (typeof s.systemPrompt === 'string' && s.systemPrompt.trim()) cur.systemPrompt = s.systemPrompt;
+    if (typeof s.veniceNoSystemPrompt === 'boolean') cur.veniceNoSystemPrompt = s.veniceNoSystemPrompt;
+    if (typeof s.veniceMaxTokens === 'number' && isFinite(s.veniceMaxTokens) && s.veniceMaxTokens > 0) cur.veniceMaxTokens = s.veniceMaxTokens;
+    if (typeof s.dailyLimitUsd === 'number' && isFinite(s.dailyLimitUsd) && s.dailyLimitUsd >= 0) cur.dailyLimitUsd = s.dailyLimitUsd;
+    if (typeof s.autoFix === 'boolean') cur.autoFix = s.autoFix;
+    if (s.gh && typeof s.gh === 'object') {
+      if (typeof s.gh.repo === 'string') cur.gh.repo = s.gh.repo;
+      if (typeof s.gh.branch === 'string') cur.gh.branch = s.gh.branch;
+      if (typeof s.gh.confirmWrite === 'boolean') cur.gh.confirmWrite = s.gh.confirmWrite;
+      if (typeof s.gh.apiBase === 'string' && s.gh.apiBase.trim()) cur.gh.apiBase = s.gh.apiBase.trim();
+    }
+    if (obj.projects && typeof obj.projects === 'object' && !Array.isArray(obj.projects)) {
+      var projs = {};
+      Object.keys(obj.projects).forEach(function (k) {
+        var p = obj.projects[k];
+        if (p && typeof p === 'object' && typeof p.notes === 'string') projs[k] = { notes: p.notes, updatedAt: Number(p.updatedAt) || Date.now() };
+      });
+      state.projects = projs;
+    }
+    var imported = null;
+    if (Array.isArray(obj.sessions)) {
+      imported = normalizeImportedSessions(obj.sessions);
+      if (imported.length) {
+        state.sessions = imported.slice(0, 30);
+        state.activeId = state.sessions[0].id;
+        state.turnRound = 0;
+      }
+    }
+    if (obj.usage && typeof obj.usage === 'object' && !Array.isArray(obj.usage)) {
+      var u = obj.usage;
+      state.usage = {
+        day: typeof u.day === 'string' ? u.day : todayKey(),
+        todayUsd: Number(u.todayUsd) || 0,
+        totalUsd: Number(u.totalUsd) || 0,
+        calls: Number(u.calls) || 0,
+        warnedDay: typeof u.warnedDay === 'string' ? u.warnedDay : ''
+      };
+    }
+    saveSettings(); saveSessions(); saveProjects(); saveUsage();
+    renderSettings(); renderAll();
+    return { sessions: state.sessions.length, projects: Object.keys(state.projects).length };
+  }
+
+  function handleBackupFile(file) {
+    if (!file) return;
+    el.backupHint.textContent = '백업 파일 읽는 중…';
+    var reader = new FileReader();
+    reader.onload = function () {
+      try {
+        var obj = JSON.parse(String(reader.result || ''));
+        var info = importBackupObject(obj);
+        el.backupHint.textContent = '백업 복원 완료 · 대화 ' + info.sessions + '개 · 프로젝트 메모 ' + info.projects + '개 · API 키/PAT는 기존 값 그대로예요';
+        toast('백업 복원 완료');
+      } catch (e) {
+        el.backupHint.textContent = '백업 불러오기 실패: ' + ((e && e.message) ? e.message : e);
+        toast('백업 파일을 읽지 못했어요');
+      }
+      el.backupInput.value = '';
+    };
+    reader.onerror = function () { el.backupHint.textContent = '백업 파일을 읽지 못했어요'; };
+    reader.readAsText(file);
+  }
+
+  /* ── 음성 받아쓰기 (ko-KR) ── */
+  function srCtor() {
+    return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+  }
+  function setVoiceUi() {
+    if (!el.btnMic) return;
+    el.btnMic.classList.toggle('listening', !!state.voice.active);
+    el.btnMic.setAttribute('aria-pressed', state.voice.active ? 'true' : 'false');
+    el.btnMic.title = state.voice.active ? '음성 받아쓰기 중지' : '음성 받아쓰기 (ko-KR)';
+  }
+  function toggleVoice() {
+    var SR = srCtor();
+    if (!SR) {
+      toast('이 브라우저는 음성 받아쓰기를 지원하지 않아요. Chrome이나 Edge에서 써 보세요.');
+      return;
+    }
+    if (state.voice.active && state.voice.rec) {
+      var curRec = state.voice.rec;
+      state.voice.active = false;
+      try { curRec.stop(); } catch (e) {}
+      setVoiceUi();
+      toast('음성 받아쓰기를 멈췄어요');
+      return;
+    }
+    var rec;
+    try { rec = new SR(); } catch (e) { toast('음성 받아쓰기를 시작하지 못했어요'); return; }
+    rec.lang = 'ko-KR';
+    rec.interimResults = true;
+    rec.continuous = true;
+    var base = el.input.value;
+    var prefix = base && !/\s$/.test(base) ? base + ' ' : base;
+    state.voice.rec = rec;
+    state.voice.active = true;
+    state.voice.base = base;
+    setVoiceUi();
+    rec.onresult = function (ev) {
+      var finalText = '', interim = '';
+      var res = (ev && ev.results) || [];
+      for (var i = 0; i < res.length; i++) {
+        var r = res[i];
+        if (!r) continue;
+        var t = (r[0] && r[0].transcript) || '';
+        if (r.isFinal) finalText += t; else interim += t;
+      }
+      var sep = (finalText && interim && !/\s$/.test(finalText)) ? ' ' : '';
+      el.input.value = prefix + finalText + sep + interim;
+      autoGrow();
+    };
+    rec.onerror = function (ev) {
+      var code = ev && ev.error ? ev.error : 'unknown';
+      var msg = (code === 'not-allowed' || code === 'service-not-allowed') ? '마이크 권한이 필요해요' : (code === 'no-speech' ? '말소리가 들리지 않았어요' : '음성 인식 오류: ' + code);
+      toast(msg);
+      state.voice.active = false;
+      state.voice.rec = null;
+      setVoiceUi();
+    };
+    rec.onend = function () {
+      if (state.voice.rec === rec) { state.voice.rec = null; state.voice.active = false; setVoiceUi(); }
+    };
+    try {
+      rec.start();
+      toast('음성 받아쓰기 시작 (ko-KR) — 다시 누르면 멈춰요');
+    } catch (e) {
+      state.voice.active = false;
+      state.voice.rec = null;
+      setVoiceUi();
+      toast('음성 받아쓰기를 시작하지 못했어요');
+    }
+  }
+
   function bindEvents() {
     // 상단바
     el.btnHistory.addEventListener('click', openHistory);
@@ -2427,7 +3127,7 @@
       var closer = t.closest && t.closest('[data-close]');
       if (closer) {
         var key = closer.getAttribute('data-close');
-        var map = { settings: 'settingsOverlay', github: 'githubOverlay', history: 'historyOverlay', file: 'fileOverlay', log: 'logOverlay', commits: 'commitsOverlay', media: 'mediaOverlay', update: 'updateOverlay' };
+        var map = { settings: 'settingsOverlay', github: 'githubOverlay', history: 'historyOverlay', file: 'fileOverlay', log: 'logOverlay', commits: 'commitsOverlay', media: 'mediaOverlay', update: 'updateOverlay', newapp: 'newAppOverlay', preview: 'previewOverlay' };
         if (map[key]) closeOverlay(map[key]);
       }
     });
@@ -2485,9 +3185,19 @@
       el.imageInput.click();
     });
     el.btnMedia.addEventListener('click', openMedia);
+    el.btnMic.addEventListener('click', toggleVoice);
     el.imageInput.addEventListener('change', function () {
       addAttachmentFiles(el.imageInput.files);
     });
+
+    // ── v1.3.0: 백업 · 복원
+    el.btnBackupExport.addEventListener('click', exportBackup);
+    el.btnBackupImport.addEventListener('click', function () { el.backupInput.value = ''; el.backupInput.click(); });
+    el.backupInput.addEventListener('change', function () {
+      var f = el.backupInput.files && el.backupInput.files[0];
+      handleBackupFile(f);
+    });
+    el.setBackupUsage.addEventListener('change', function () { state.backupUsage = !!el.setBackupUsage.checked; });
 
     // ── 설정 시트
     el.presetChips.addEventListener('click', function (ev) {
@@ -2553,6 +3263,7 @@
       saveSettings(); flashSaved();
       state.gh.files = null; state.gh.workflows = null; state.gh.runs = null; state.gh.path = '';
       el.ghRepoSelect.value = state.settings.gh.repo;
+      resetPagesUi();
       var s0 = currentSession();
       if (s0 && !s0.messages.length) s0.repo = state.settings.gh.repo;
     });
@@ -2612,6 +3323,26 @@
     el.ghFilesRefresh.addEventListener('click', function () { ghLoadFiles(state.gh.path); });
     el.ghActionsRefresh.addEventListener('click', ghLoadActions);
     el.ghRefreshRepos.addEventListener('click', loadReposForSettings);
+    // ── v1.3.0: 새 앱 만들기 · 미리보기 · Pages · 워크플로 추가
+    el.btnNewApp.addEventListener('click', openNewApp);
+    el.btnGhPreview.addEventListener('click', openPreview);
+    el.btnPreviewRefresh.addEventListener('click', openPreview);
+    el.btnPagesCheck.addEventListener('click', checkPagesStatus);
+    el.btnGhWorkflowAdd.addEventListener('click', addWorkflowToRepo);
+    el.btnCreateApp.addEventListener('click', createNewApp);
+    el.newAppTypeChips.addEventListener('click', function (ev) {
+      var b = ev.target.closest('[data-apptype]');
+      if (!b || state.newApp.busy) return;
+      state.newApp.type = b.getAttribute('data-apptype') === 'apk' ? 'apk' : 'pwa';
+      state.newApp.isPrivate = state.newApp.type === 'apk';
+      renderNewAppUi();
+    });
+    el.newAppVisChips.addEventListener('click', function (ev) {
+      var b = ev.target.closest('[data-appvis]');
+      if (!b || state.newApp.busy) return;
+      state.newApp.isPrivate = b.getAttribute('data-appvis') === 'private';
+      renderNewAppUi();
+    });
     el.ghRepoSelect.addEventListener('change', function () {
       state.settings.gh.repo = el.ghRepoSelect.value;
       saveSettings();
@@ -2619,6 +3350,7 @@
       el.setGhRepo.value = state.settings.gh.repo;
       var s0 = currentSession();
       if (s0 && !s0.messages.length) s0.repo = state.settings.gh.repo;
+      resetPagesUi();
       renderGithubSheet();
       if (state.settings.gh.repo && state.settings.gh.pat) {
         if (state.gh.tab === 'files') ghLoadFiles('');

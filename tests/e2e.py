@@ -211,7 +211,7 @@ def main():
           const keys = await caches.keys();
           return { scope: reg.scope, active: !!(reg.active), keys };
         }""")
-        check('서비스 워커 활성화 + 캐시 code-studio-v1.2.0', sw_ready['active'] and 'code-studio-v1.2.0' in sw_ready['keys'], json.dumps(sw_ready))
+        check('서비스 워커 활성화 + 캐시 code-studio-v1.3.0', sw_ready['active'] and 'code-studio-v1.3.0' in sw_ready['keys'], json.dumps(sw_ready))
         sw_fetch = page.evaluate("""async () => {
           const r = await fetch('./sw.js'); const m = await fetch('./manifest.webmanifest');
           const mj = await m.json();
@@ -318,7 +318,7 @@ def main():
         check('LLM 요청 1회', len(lg) == 1, str(len(lg)))
         req = lg[-1]
         check('모델/키/스트림/도구 전달', req['model'] == 'mock-agent' and req['auth'] == 'Bearer ' + API_KEY and req['stream'] is True, json.dumps({k: req[k] for k in ('model', 'auth', 'stream')}))
-        check('도구 6종 정의 전달', sorted(req['tools']) == sorted(['gh_list_repos', 'gh_list_files', 'gh_read_file', 'gh_write_file', 'gh_list_workflows', 'gh_get_run_logs']), str(req['tools']))
+        check('도구 9종 정의 전달', sorted(req['tools']) == sorted(['gh_list_repos', 'gh_list_files', 'gh_read_file', 'gh_write_file', 'gh_list_workflows', 'gh_get_run_logs', 'search_repo', 'read_file_range', 'patch_file']), str(req['tools']))
         check('시스템 프롬프트(기본 코딩 에이전트) 전달', 'GitHub 저장소를 직접 읽고 고치는 코딩 에이전트' in req['system'], req['system'])
         sess = page.evaluate("() => JSON.parse(localStorage.getItem('codeStudio.sessions.v1'))")
         check('대화 히스토리 localStorage 저장', len(sess['sessions']) == 1 and len(sess['sessions'][0]['messages']) == 2 and sess['sessions'][0]['title'] == 'hello stream')
@@ -601,8 +601,8 @@ def main():
         page.wait_for_selector('#settingsOverlay.open')
         page.click('#btnCheckUpdate')
         page.wait_for_function("() => document.querySelector('#updateStatus').textContent.includes('최신 버전')", timeout=8000)
-        check('업데이트 확인 → 최신 버전 안내', 'v1.2.0' in page.inner_text('#updateStatus'), page.inner_text('#updateStatus'))
-        check('정보 섹션 버전', page.inner_text('#aboutVersion') == 'v1.2.0')
+        check('업데이트 확인 → 최신 버전 안내', 'v1.3.0' in page.inner_text('#updateStatus'), page.inner_text('#updateStatus'))
+        check('정보 섹션 버전', page.inner_text('#aboutVersion') == 'v1.3.0')
         page.click('#settingsOverlay .sheet-foot [data-close="settings"]')
 
         # ───────────────── 13. 오프라인 캐시
@@ -887,7 +887,7 @@ def main():
         check('히스토리 “이 저장소” 필터 동작', repo_items >= 1 and all_items >= repo_items)
         check_layout(page, '프로젝트 메모 · 히스토리')
         page.click('#historyOverlay .drawer-head [data-close="history"]'); page.wait_for_selector('#historyOverlay', state='hidden')
-        no_secret_leak(page, 'v1.2.0 최종')
+        no_secret_leak(page, 'v1.3.0 최종', allow_sessions=False)
 
         # ───────────────── 21. Venice 이미지 생성 · 편집 (Private 모델) ─────────────────
         print('[21] Venice 이미지 생성 · 편집 (Private 모델)')
@@ -1040,6 +1040,388 @@ def main():
             page.screenshot(path=os.path.join(ART, 'test-14-video-chat.png'))
             check_layout(page, '영상 프레임 채팅')
 
+        # ═════════════════ v1.3.0 신규 기능 ═════════════════
+        import re as _re
+        import base64 as _b64p
+        # ───────────────── 26. v1.3.0 버전 표기 통일 ─────────────────
+        print('[26] v1.3.0 버전 표기')
+        check('앱 버전 1.3.0', page.evaluate("() => window.CS_APP.version") == '1.3.0', str(page.evaluate("() => window.CS_APP.version")))
+        check('하단바 버전 v1.3.0', 'v1.3.0' in page.inner_text('#composerFoot'), page.inner_text('#composerFoot'))
+        ver = page.evaluate("""async () => {
+          const files = ['sw.js', 'index.html', 'app.js', 'presets.js', 'templates.js', 'styles.css', 'github.js'];
+          const out = {};
+          for (const f of files) { const r = await fetch('./' + f + '?v=1.3.0'); out[f] = { status: r.status, text: await r.text() }; }
+          return out;
+        }""")
+        check('sw.js v1.3.0 · cache code-studio-v1.3.0 · templates.js 캐시', "const VERSION = 'v1.3.0'" in ver['sw.js']['text'] and "const CACHE = 'code-studio-' + VERSION" in ver['sw.js']['text'] and "templates.js?v=1.3.0" in ver['sw.js']['text'] and "app.js?v=1.3.0" in ver['sw.js']['text'], ver['sw.js']['text'][:120])
+        check('index.html ?v=1.3.0 + templates.js 로드', all(('?v=1.3.0' in ver['index.html']['text']) for _ in [0]) and 'styles.css?v=1.3.0' in ver['index.html']['text'] and 'templates.js?v=1.3.0' in ver['index.html']['text'] and 'v1.3.0' in ver['index.html']['text'])
+        check('app.js 헤더 v1.3.0 · presets.js APP_VERSION 1.3.0', ver['app.js']['text'].startswith('/* Code Studio v1.3.0') and "var APP_VERSION = '1.3.0'" in ver['presets.js']['text'])
+        check('templates.js v1.3.0 템플릿(CS.templates · build-apk-drive.yml)', 'CS.templates' in ver['templates.js']['text'] and 'build-apk-drive.yml' in ver['templates.js']['text'] and 'skipWaiting' in ver['templates.js']['text'])
+
+        # ───────────────── 27. 백업 내보내기 / 불러오기 (키·PAT 제외) ─────────────────
+        print('[27] 백업 · 복원 (JSON · 키·PAT 제외)')
+        page.click('#btnSettings'); page.wait_for_selector('#settingsOverlay.open')
+        page.locator('#backupSec').scroll_into_view_if_needed()
+        bs_txt = page.inner_text('#backupSec')
+        check('설정에 백업·복원 섹션(키·토큰 제외 안내)', '백업 · 복원' in bs_txt and '키·토큰 제외' in bs_txt and page.is_checked('#setBackupUsage') and page.is_visible('#btnBackupExport') and page.is_visible('#btnBackupImport'), bs_txt[:120])
+        check_layout(page, '설정 백업 섹션')
+        before_sessions = page.evaluate("() => window.CS_APP.getState().sessionCount")
+        before_notes = page.evaluate("() => JSON.parse(localStorage.getItem('codeStudio.projects.v1') || '{}')")
+        with page.expect_download() as dl_info:
+            page.click('#btnBackupExport')
+        dl = dl_info.value
+        backup_path = os.path.join(ART, 'backup.json')
+        dl.save_as(backup_path)
+        raw_backup = open(backup_path, encoding='utf-8').read()
+        bj = json.loads(raw_backup)
+        check('백업 파일명 code-studio-backup-*.json', dl.suggested_filename.startswith('code-studio-backup-') and dl.suggested_filename.endswith('.json'), dl.suggested_filename)
+        check('백업 JSON 구조(kind · sessions · projects · settings · usage)', bj.get('kind') == 'code-studio-backup' and isinstance(bj.get('sessions'), list) and isinstance(bj.get('projects'), dict) and isinstance(bj.get('settings'), dict) and isinstance(bj.get('usage'), dict), str(list(bj.keys())))
+        check('백업 settings: preset/model/systemPrompt 포함 · apiKeys·pat 없음', bj['settings'].get('preset') == 'custom' and bj['settings'].get('models', {}).get('custom') == 'mock-agent' and 'GitHub 저장소를 직접 읽고 고치는 코딩 에이전트' in bj['settings'].get('systemPrompt', '') and 'apiKeys' not in bj['settings'] and 'pat' not in (bj['settings'].get('gh') or {}), str(list(bj['settings'].keys())))
+        check('백업 projects: 프로젝트 메모 포함', REPO in bj['projects'] and bj['projects'][REPO].get('notes') == before_notes[REPO]['notes'])
+        check('백업 sessions: 현재 대화 전부 포함', len(bj['sessions']) == before_sessions and before_sessions >= 1, f"{len(bj['sessions'])}/{before_sessions}")
+        secret_hits = [p for p in [API_KEY, GH_PAT, VENICE_KEY] if p in raw_backup]
+        secret_hits += _re.findall(r'ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|vapi-[A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----', raw_backup)
+        check('백업 JSON에 API 키·PAT·토큰 패턴 0건', not secret_hits, str(secret_hits)[:200])
+        check('백업 저장 안내 문구', '저장 완료' in page.inner_text('#backupHint') and '포함되지 않았어요' in page.inner_text('#backupHint'), page.inner_text('#backupHint'))
+        page.uncheck('#setBackupUsage')
+        with page.expect_download() as dl_info2:
+            page.click('#btnBackupExport')
+        p2 = os.path.join(ART, 'backup-nousage.json')
+        dl_info2.value.save_as(p2)
+        bj2 = json.loads(open(p2, encoding='utf-8').read())
+        check('usage 옵션 OFF → usage 없이 내보내기', 'usage' not in bj2 and isinstance(bj2.get('sessions'), list) and 'apiKeys' not in (bj2.get('settings') or {}))
+        page.check('#setBackupUsage')
+        # 상태 망가뜨리기: 프롬프트 변경 · 대화 모두 지우기 · 프로젝트 메모 변경
+        page.fill('#setSystemPrompt', '임시로 바꾼 프롬프트')
+        page.click('#btnClearAll')
+        page.click('#btnClearAll')
+        page.wait_for_function("() => document.querySelector('#clearHint').textContent.includes('모두 지웠어요')", timeout=4000)
+        page.evaluate("""() => { const p = JSON.parse(localStorage.getItem('codeStudio.projects.v1') || '{}'); for (const k in p) p[k].notes = 'TEMP'; localStorage.setItem('codeStudio.projects.v1', JSON.stringify(p)); }""")
+        page.click('#settingsOverlay .sheet-foot [data-close="settings"]'); page.wait_for_selector('#settingsOverlay', state='hidden')
+        page.reload(wait_until='load'); page.wait_for_selector('#welcome', state='visible')
+        check('복원 전 상태: 대화 지움 · 프롬프트 변경', page.evaluate("() => window.CS_APP.getState().sessionCount") == 1 and page.evaluate("() => JSON.parse(localStorage.getItem('codeStudio.settings.v1')).systemPrompt") == '임시로 바꾼 프롬프트')
+        page.click('#btnSettings'); page.wait_for_selector('#settingsOverlay.open')
+        page.locator('#backupSec').scroll_into_view_if_needed()
+        page.set_input_files('#backupInput', backup_path)
+        page.wait_for_function("() => document.querySelector('#backupHint').textContent.includes('백업 복원 완료')", timeout=5000)
+        bh = page.inner_text('#backupHint')
+        check('백업 복원 완료 안내(대화·메모·키 보존)', '백업 복원 완료' in bh and '기존 값 그대로' in bh, bh)
+        rest = page.evaluate("""(repo) => { const s = JSON.parse(localStorage.getItem('codeStudio.settings.v1')); const se = JSON.parse(localStorage.getItem('codeStudio.sessions.v1')); const p = JSON.parse(localStorage.getItem('codeStudio.projects.v1') || '{}'); return { prompt: s.systemPrompt, preset: s.preset, model: s.models.custom, customKey: s.apiKeys.custom, veniceKey: s.apiKeys.venice, pat: s.gh.pat, repo: s.gh.repo, sessions: se.sessions.length, firstTitle: se.sessions[0].title, notes: p[repo] ? p[repo].notes : '', promptInput: document.getElementById('setSystemPrompt').value }; }""", REPO)
+        check('복원: 대화 수·첫 대화 제목', rest['sessions'] == before_sessions and rest['firstTitle'] == bj['sessions'][0]['title'], json.dumps({k: rest[k] for k in ('sessions', 'firstTitle')}, ensure_ascii=False))
+        check('복원: 시스템 프롬프트·프리셋·모델', rest['prompt'] == bj['settings']['systemPrompt'] and rest['promptInput'] == bj['settings']['systemPrompt'] and rest['preset'] == 'custom' and rest['model'] == 'mock-agent')
+        check('복원: 프로젝트 메모', rest['notes'] == before_notes[REPO]['notes'], rest['notes'][:60])
+        check('복원: API 키·Venice 키·GitHub PAT 기존 값 보존', rest['customKey'] == API_KEY and rest['veniceKey'] == VENICE_KEY and rest['pat'] == GH_PAT)
+        check('복원: 저장소 선택', rest['repo'] == REPO, rest['repo'])
+        # 악성(변조) 백업: apiKeys/pat을 넣어도 무시하고 기존 키 보존
+        evil_pat = 'gh' + 'p_' + ('EvilElem' * 5)
+        evil = {
+            'kind': 'code-studio-backup', 'app': 'Code Studio', 'version': '1.3.0', 'exportedAt': '2026-12-27T00:00:00Z',
+            'settings': {'preset': 'custom', 'models': {'custom': 'mock-agent'}, 'systemPrompt': 'evil prompt',
+                         'apiKeys': {'custom': 'EVIL-CUSTOM-KEY-123456', 'venice': 'EVIL-VENICE-KEY-123456'},
+                         'gh': {'repo': REPO, 'pat': evil_pat, 'confirmWrite': True}},
+            'projects': {},
+            'sessions': [{'id': 'evil-1', 'title': '침입 대화', 'createdAt': 1, 'updatedAt': 2, 'messages': [{'role': 'user', 'content': '안녕'}, {'role': 'assistant', 'content': '응'}]}]
+        }
+        evil_path = os.path.join(ART, 'backup-evil.json')
+        json.dump(evil, open(evil_path, 'w', encoding='utf-8'), ensure_ascii=False)
+        page.set_input_files('#backupInput', evil_path)
+        page.wait_for_function("() => document.querySelector('#backupHint').textContent.includes('백업 복원 완료')", timeout=5000)
+        ev = page.evaluate("""(arg) => { const s = JSON.parse(localStorage.getItem('codeStudio.settings.v1')); const se = JSON.parse(localStorage.getItem('codeStudio.sessions.v1')); const all = JSON.stringify(localStorage); return { prompt: s.systemPrompt, customKey: s.apiKeys.custom, veniceKey: s.apiKeys.venice, pat: s.gh.pat, title: se.sessions[0].title, evilStored: all.includes('EVIL-') || all.includes(arg.evilPat) }; }""", {'evilPat': evil_pat})
+        check('변조 백업: apiKeys·pat 필드 무시하고 기존 키/PAT 보존', ev['customKey'] == API_KEY and ev['veniceKey'] == VENICE_KEY and ev['pat'] == GH_PAT and not ev['evilStored'], json.dumps({k: ev[k] for k in ('customKey', 'pat', 'evilStored')})[:200])
+        check('변조 백업: 나머지(프롬프트·대화)는 정상 복원', ev['prompt'] == 'evil prompt' and ev['title'] == '침입 대화', json.dumps(ev, ensure_ascii=False)[:200])
+        # 올바른 백업 다시 불러오기 → 원상 복구, 잘못된 파일 → 실패 안내
+        page.set_input_files('#backupInput', backup_path)
+        page.wait_for_function("() => document.querySelector('#backupHint').textContent.includes('백업 복원 완료')", timeout=5000)
+        bad_path = os.path.join(ART, 'backup-bad.json')
+        open(bad_path, 'w', encoding='utf-8').write('{not json')
+        page.set_input_files('#backupInput', bad_path)
+        page.wait_for_function("() => document.querySelector('#backupHint').textContent.includes('실패')", timeout=5000)
+        check('깨진 백업 파일 → 실패 안내(기존 데이터 유지)', '불러오기 실패' in page.inner_text('#backupHint') and page.evaluate("() => JSON.parse(localStorage.getItem('codeStudio.settings.v1')).systemPrompt") == bj['settings']['systemPrompt'], page.inner_text('#backupHint')[:200])
+        page.click('#settingsOverlay .sheet-foot [data-close="settings"]'); page.wait_for_selector('#settingsOverlay', state='hidden')
+        no_secret_leak(page, '백업 복원 뒤')
+
+        # ───────────────── 28. patch_file 부분 수정 + 빨강/초록 Diff ─────────────────
+        print('[28] patch_file 부분 수정 · Diff')
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log()
+        send(page, 'AGENT: patch readme')
+        page.wait_for_selector('[data-action="confirm-write"]', timeout=15000)
+        pend = page.inner_text('.pending-box')
+        check('부분 수정 승인 카드(부분 수정 pill · 경로 · 메시지)', '부분 수정' in pend and 'README.md' in pend and 'docs: patch readme' in pend, pend[:300])
+        del_lines = page.locator('.pending-box .diff-line.del').all_inner_texts()
+        add_lines = page.locator('.pending-box .diff-line.add').all_inner_texts()
+        check('승인 카드에 빨간(−) 삭제 줄 · 초록(+) 추가 줄', any('Restored old README' in t for t in del_lines) and any('Patched hello from code-studio!' in t for t in add_lines), f'{del_lines} / {add_lines}')
+        check('부분 수정 diff 통계 +1 −1 · 승인 전 PUT 없음', '+1' in pend and '−1' in pend and sum(1 for r in log()['gh'] if r['method'] == 'PUT') == 0, pend[:400])
+        req0 = log()['llm'][0]
+        check('도구 9종 정의 전달(patch_file · search_repo · read_file_range 포함)', sorted(req0['tools']) == sorted(['gh_list_repos', 'gh_list_files', 'gh_read_file', 'gh_write_file', 'gh_list_workflows', 'gh_get_run_logs', 'search_repo', 'read_file_range', 'patch_file']), str(req0['tools']))
+        page.screenshot(path=os.path.join(ART, 'test-15-patch-diff.png'))
+        check_layout(page, '부분 수정 diff 카드')
+        page.click('[data-action="confirm-write"]')
+        wait_text(page, 'README.md를 부분 수정해서 커밋했어요', timeout=15000)
+        wait_idle(page)
+        puts = [r for r in log()['gh'] if r['method'] == 'PUT']
+        check('부분 수정 PUT 1회 · README.md · 메시지', len(puts) == 1 and puts[0]['path'].endswith('/contents/README.md') and puts[0]['message'] == 'docs: patch readme', json.dumps([{k: puts[0][k] for k in ('path', 'message')}] if puts else []))
+        dec = _b64p.b64decode(puts[0]['content_b64']).decode('utf-8') if puts else ''
+        check('부분 수정: old_text만 바뀌고 나머지 줄 그대로', dec == '# Demo\n\nPatched hello from code-studio!\n', repr(dec))
+        cards = page.locator('#messages .toolcard.ok')
+        check('부분 수정 카드 완료 · 요약 (+1 −1)', cards.count() == 1 and '부분 수정 커밋' in cards.last.inner_text() and '(+1 −1)' in cards.last.inner_text(), cards.last.inner_text()[:200])
+        cards.last.locator('[data-action="toggle-details"]').click()
+        wd = cards.last.locator('.tool-details')
+        check('부분 수정 카드 diff 보기(빨강 − · 초록 +)', wd.locator('.diff-line.del').count() == 1 and wd.locator('.diff-line.add').count() == 1 and 'old_text → new_text 치환 1곳' in wd.inner_text(), wd.inner_text()[:300])
+        no_secret_leak(page, 'patch_file 뒤')
+        reset_log()
+        send(page, 'AGENT: patch missing')
+        wait_text(page, '찾지 못했다고 알려 줬어요', timeout=15000); wait_idle(page)
+        check('old_text 없음 → 오류 카드 · 승인 카드 없음 · PUT 없음', page.locator('#messages .toolcard.err').count() == 1 and page.locator('.pending-box').count() == 0 and not any(r['method'] == 'PUT' for r in log()['gh']))
+        check('오류 카드 문구(찾지 못함)', '찾지 못했' in page.locator('#messages .toolcard.err').last.inner_text(), page.locator('#messages .toolcard.err').last.inner_text()[:200])
+        reset_log()
+        send(page, 'AGENT: patch dup')
+        wait_text(page, '여러 곳이라 막혔다고 알려 줬어요', timeout=15000); wait_idle(page)
+        check('old_text 여러 곳 → 오류 카드(여러 곳) · PUT 없음', page.locator('#messages .toolcard.err').count() == 2 and '여러 곳' in page.locator('#messages .toolcard.err').last.inner_text() and not any(r['method'] == 'PUT' for r in log()['gh']), page.locator('#messages .toolcard.err').last.inner_text()[:200])
+        reset_log()
+        send(page, 'AGENT: patch secret')
+        wait_text(page, '비밀값이 바뀐 내용에 들어 있어 부분 수정 커밋을 막았어요', timeout=15000); wait_idle(page)
+        check('patch_file 새 내용에 비밀값 → 커밋 차단 · PUT 없음', page.locator('#messages .toolcard.blocked').count() == 1 and not any(r['method'] == 'PUT' for r in log()['gh']) and '비밀값' in page.locator('#messages .toolcard.blocked').last.inner_text(), page.locator('#messages .toolcard.blocked').last.inner_text()[:200])
+        page.click('#btnSettings'); page.wait_for_selector('#settingsOverlay.open')
+        page.uncheck('#setConfirmWrite')
+        page.click('#settingsOverlay .sheet-foot [data-close="settings"]'); page.wait_for_selector('#settingsOverlay', state='hidden')
+        reset_log(); send(page, 'AGENT: patch direct')
+        wait_text(page, '확인 없이 바로 부분 수정 커밋했어요', timeout=15000); wait_idle(page)
+        puts = [r for r in log()['gh'] if r['method'] == 'PUT']
+        dec2 = _b64p.b64decode(puts[0]['content_b64']).decode('utf-8') if puts else ''
+        check('확인 OFF → 승인 카드 없이 부분 수정 PUT 1회', len(puts) == 1 and page.locator('.pending-box').count() == 0 and dec2 == '# Demo\n\nDirect patched README\n', repr(dec2))
+        page.click('#btnSettings'); page.wait_for_selector('#settingsOverlay.open')
+        page.check('#setConfirmWrite')
+        page.click('#settingsOverlay .sheet-foot [data-close="settings"]'); page.wait_for_selector('#settingsOverlay', state='hidden')
+
+        # ───────────────── 29. search_repo · read_file_range (대형 코드베이스) ─────────────────
+        print('[29] search_repo · read_file_range')
+        page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+        reset_log()
+        send(page, 'AGENT: search range')
+        wait_text(page, '검색과 줄 범위 읽기 완료', timeout=20000); wait_idle(page)
+        gl = log()['gh']
+        check('search_repo: git tree 재귀 조회 + 파일 내용 읽기', any(r['method'] == 'GET' and '/git/trees/' in r['path'] for r in gl) and any('/contents/src/app.js' in r['path'] for r in gl), str([r['path'] for r in gl])[:300])
+        ok_cards = page.locator('#messages .toolcard.ok')
+        check('검색·범위 읽기 카드 2개 완료', ok_cards.count() == 2, str(ok_cards.count()))
+        scard = ok_cards.nth(ok_cards.count() - 2); rcard = ok_cards.last
+        check('search_repo 카드: 내용 1곳 · 파일 2개 검색 요약', '내용 1곳' in scard.inner_text() and '저장소 검색' in scard.inner_text() and '파일 2개 검색' in scard.inner_text(), scard.inner_text()[:200])
+        scard.locator('[data-action="toggle-details"]').click()
+        sdet = scard.locator('.tool-details').inner_text()
+        check('search_repo 상세: src/app.js:1 · 스니펫', 'src/app.js:1' in sdet and 'console.log("fixed by autofix")' in sdet, sdet[:300])
+        check('read_file_range 카드: 줄 범위 발췌(L1–1 · 총 2줄 중 1줄)', '줄 범위 읽기' in rcard.inner_text() and 'L1–1' in rcard.inner_text() and '총 2줄 중 1줄' in rcard.inner_text(), rcard.inner_text()[:200])
+        rcard.locator('[data-action="toggle-details"]').click()
+        rdet = rcard.locator('.tool-details').inner_text()
+        check('read_file_range 상세: 번호 붙은 1번째 줄만', '1: console.log("fixed by autofix");' in rdet and '2:' not in rdet, rdet[:200])
+        llm = log()['llm']
+        tool_roles = [m for m in llm[-1]['messages'] if m['role'] == 'tool'] if llm else []
+        check('도구 결과가 모델에 되돌아감(3회 호출 · tool 결과 2개 ok)', len(llm) == 3 and len(tool_roles) == 2 and all('"ok":true' in (m.get('content') or '') for m in tool_roles), f'{len(llm)} / {len(tool_roles)}')
+        reset_log()
+        send(page, 'AGENT: range big')
+        wait_text(page, '줄 범위가 너무 커서 막혔다고 알려 줬어요', timeout=15000); wait_idle(page)
+        check('400줄 초과 줄 범위 요청 → 오류 카드', '최대 400줄' in page.locator('#messages .toolcard.err').last.inner_text(), page.locator('#messages .toolcard.err').last.inner_text()[:200])
+
+        # ───────────────── 30. 새 앱 만들기(PWA) · Pages · 미리보기 ─────────────────
+        print('[30] 새 앱 만들기(PWA) · Pages · 미리보기')
+        page.click('#btnGithub'); page.wait_for_selector('#githubOverlay.open')
+        page.click('#btnNewApp'); page.wait_for_selector('#newAppOverlay.open')
+        check('새 앱 만들기 시트: 이름·유형·공개범위·설명', page.is_visible('#newAppName') and page.locator('#newAppTypeChips .chip').all_inner_texts() == ['PWA 웹앱', '안드로이드 APK'] and page.locator('#newAppVisChips .chip').all_inner_texts() == ['공개', '비공개'] and page.is_visible('#newAppDesc'))
+        check('기본 유형 PWA · 공개 · 파일 안내', page.locator('#newAppTypeChips .chip.on').inner_text() == 'PWA 웹앱' and page.locator('#newAppVisChips .chip.on').inner_text() == '공개' and 'manifest.webmanifest' in page.inner_text('#newAppWhat') and '자동 업데이트' in page.inner_text('#newAppWhat'), page.inner_text('#newAppWhat')[:120])
+        check_layout(page, '새 앱 만들기 시트')
+        page.screenshot(path=os.path.join(ART, 'test-16-newapp-sheet.png'))
+        page.click('#btnCreateApp')
+        check('빈 이름 → 안내 문구', '앱 이름은' in page.inner_text('#newAppStatus'), page.inner_text('#newAppStatus'))
+        page.fill('#newAppName', 'my-pwa-app')
+        page.fill('#newAppDesc', '테스트 PWA 앱')
+        reset_log()
+        page.click('#btnCreateApp')
+        page.wait_for_function("() => document.querySelector('#newAppStatus').textContent.includes('저장소 완성')", timeout=20000)
+        st_txt = page.inner_text('#newAppStatus')
+        steps_txt = page.inner_text('#newAppSteps')
+        check('생성 단계: 저장소 · 파일 8개 · Pages ✓', steps_txt.count('✓') >= 10 and 'Pages 활성화' in steps_txt and 'index.html' in steps_txt and 'sw.js' in steps_txt, steps_txt[-300:])
+        gl = log()['gh']
+        cr = [r for r in gl if r['method'] == 'POST' and r['path'] == '/user/repos']
+        check('POST /user/repos: 이름 · 공개 · 설명', len(cr) == 1 and cr[0].get('name') == 'my-pwa-app' and cr[0].get('private') is False and cr[0].get('description') == '테스트 PWA 앱', json.dumps(cr)[:300])
+        puts = [r for r in gl if r['method'] == 'PUT']
+        paths = sorted(r['path'].split('/contents/')[1] for r in puts)
+        pwa_files = ['.gitignore', 'README.md', 'app.js', 'icon.svg', 'index.html', 'manifest.webmanifest', 'styles.css', 'sw.js']
+        check('PWA 기본 파일 8개 일괄 커밋', paths == sorted(pwa_files), str(paths))
+        def _put_text(path_suffix):
+            for r in puts:
+                if r['path'].endswith('/contents/' + path_suffix):
+                    return _b64p.b64decode(r['content_b64']).decode('utf-8')
+            return ''
+        man = json.loads(_put_text('manifest.webmanifest') or '{}')
+        check('manifest: 상대경로 start_url/scope · icon.svg', man.get('start_url') == './' and man.get('scope') == './' and any(i.get('src') == './icon.svg' for i in man.get('icons', [])), json.dumps(man, ensure_ascii=False)[:200])
+        sw_t = _put_text('sw.js')
+        check('템플릿 sw.js: skipWaiting + clients.claim + 캐시', 'self.skipWaiting()' in sw_t and 'self.clients.claim()' in sw_t and 'const CACHE = "my-pwa-app-" + VERSION' in sw_t, sw_t[:200])
+        app_t = _put_text('app.js')
+        check('템플릿 app.js: 열면 자동 업데이트(load/visibilitychange update · controllerchange 1회 리로드)', "addEventListener('load'" in app_t and 'visibilitychange' in app_t and 'registration.update()' in app_t and 'controllerchange' in app_t and 'location.reload()' in app_t and 'refreshing' in app_t, app_t[:200])
+        idx_t = _put_text('index.html')
+        check('템플릿 index.html: 상대경로 manifest/styles/app.js', './manifest.webmanifest' in idx_t and './styles.css' in idx_t and './app.js' in idx_t and 'my-pwa-app' in idx_t)
+        pages_posts = [r for r in gl if r['method'] == 'POST' and r['path'].endswith('/pages')]
+        check('PWA → GitHub Pages 활성화 POST(/pages) 1회', len(pages_posts) == 1 and pages_posts[0]['path'] == '/repos/gukiya123-ship-it/my-pwa-app/pages' and pages_posts[0].get('branch') == 'main', json.dumps(pages_posts)[:200])
+        check('완성 안내 + 라이브 열기 링크', 'Pages 활성화됨' in st_txt and page.is_visible('#newAppResult') and page.get_attribute('#newAppLiveLink', 'href') == GH_BASE + '/pages/gukiya123-ship-it/my-pwa-app/' and page.get_attribute('#newAppRepoLink', 'href') == 'https://github.com/gukiya123-ship-it/my-pwa-app', st_txt[:200])
+        check('새 저장소가 선택됨', page.evaluate("() => JSON.parse(localStorage.getItem('codeStudio.settings.v1')).gh.repo") == 'gukiya123-ship-it/my-pwa-app')
+        page.screenshot(path=os.path.join(ART, 'test-17-newapp-done.png'))
+        check_layout(page, '새 앱 만들기 완료')
+        page.click('#newAppOverlay .sheet-head [data-close="newapp"]'); page.wait_for_selector('#newAppOverlay', state='hidden')
+        page.wait_for_selector('#ghFileList .gh-row', timeout=8000)
+        rows = page.inner_text('#ghFileList')
+        check('GitHub 시트 파일 목록에 템플릿 파일', all(n in rows for n in ['index.html', 'styles.css', 'app.js', 'sw.js', 'manifest.webmanifest', 'icon.svg', 'README.md', '.gitignore']), rows[:300])
+        cs_link = page.evaluate("() => { const a = document.getElementById('ghCodespacesLink'); return { href: a.href, target: a.target, hidden: a.hidden, text: a.textContent }; }")
+        check('Codespaces 열기 버튼(codespaces.new/owner/repo)', cs_link['href'] == 'https://codespaces.new/gukiya123-ship-it/my-pwa-app' and cs_link['target'] == '_blank' and not cs_link['hidden'] and 'Codespaces 열기' in cs_link['text'], json.dumps(cs_link, ensure_ascii=False))
+        reset_log()
+        page.click('#btnPagesCheck')
+        page.wait_for_function("() => document.querySelector('#ghPagesStatus').textContent.includes('Pages 활성화됨')", timeout=8000)
+        ps = page.inner_text('#ghPagesStatus')
+        check('Pages 상태 확인: GET /pages · 상태 built · 라이브 HTTP 200', '상태 built' in ps and '라이브 응답 HTTP 200' in ps and GH_BASE + '/pages/gukiya123-ship-it/my-pwa-app/' in ps, ps)
+        live = page.evaluate("() => { const a = document.getElementById('ghLiveLink'); return { href: a.href, hidden: a.hidden, target: a.target }; }")
+        check('라이브 열기 ↗ 링크 버튼', not live['hidden'] and live['href'] == GH_BASE + '/pages/gukiya123-ship-it/my-pwa-app/' and live['target'] == '_blank', json.dumps(live))
+        gl = log()['gh']
+        check('Pages 상태 API + 라이브 URL 실제 요청', any(r['path'] == '/repos/gukiya123-ship-it/my-pwa-app/pages' for r in gl) and any(r['path'] == '/pages/gukiya123-ship-it/my-pwa-app/' for r in gl), str([r['path'] for r in gl])[:200])
+        reset_log()
+        page.click('#btnGhPreview'); page.wait_for_selector('#previewOverlay.open')
+        page.wait_for_function("() => document.querySelector('#previewStatus').textContent.includes('즉시 미리보기')", timeout=10000)
+        prev = page.evaluate("() => { const f = document.getElementById('previewFrame'); return { sandbox: f.getAttribute('sandbox'), srcdoc: f.getAttribute('srcdoc') || '' }; }")
+        check('미리보기 iframe sandbox=allow-scripts', prev['sandbox'] == 'allow-scripts', prev['sandbox'])
+        check('미리보기: 상대 CSS/JS를 합쳐 srcdoc 구성(style/script data-src)', '<style data-src="styles.css">' in prev['srcdoc'] and '<script data-src="app.js">' in prev['srcdoc'] and '<link rel="stylesheet"' not in prev['srcdoc'] and 'src="./app.js"' not in prev['srcdoc'] and '--ink' in prev['srcdoc'] and 'btnPlus' in prev['srcdoc'])
+        check('미리보기: manifest/icon 링크 제거 · 서비스워커 가드', '<link rel="manifest"' not in prev['srcdoc'] and 'serviceWorker.register=function' in prev['srcdoc'])
+        check('미리보기 상태 문구(합친 파일)', '합친 파일: styles.css, app.js' in page.inner_text('#previewStatus'), page.inner_text('#previewStatus'))
+        frame = page.frame_locator('#previewFrame')
+        frame.locator('h1').wait_for(timeout=5000)
+        check('미리보기 iframe 렌더(h1)', frame.locator('h1').inner_text() == 'my-pwa-app', frame.locator('h1').inner_text())
+        frame.locator('#btnPlus').click(); frame.locator('#btnPlus').click()
+        check('미리보기 iframe 안에서 앱 동작(카운터 +2)', frame.locator('#count').inner_text() == '2', frame.locator('#count').inner_text())
+        page.screenshot(path=os.path.join(ART, 'test-18-preview.png'))
+        check_layout(page, '미리보기 모달')
+        reset_log()
+        page.click('#btnPreviewRefresh')
+        page.wait_for_timeout(500)
+        check('미리보기 새로고침 → index.html 다시 읽음', any('/contents/index.html' in r['path'] for r in log()['gh']), str([r['path'] for r in log()['gh']])[:200])
+        page.click('#previewOverlay .sheet-head [data-close="preview"]'); page.wait_for_selector('#previewOverlay', state='hidden')
+        page.select_option('#ghRepoSelect', REPO)
+        page.wait_for_selector('#ghFileList .gh-row', timeout=8000)
+        page.click('#btnGhPreview'); page.wait_for_selector('#previewOverlay.open')
+        page.wait_for_function("() => document.querySelector('#previewStatus').textContent.includes('index.html이 없어요')", timeout=8000)
+        check('index.html 없는 저장소 → 안내 · iframe 비움', 'index.html이 없어요' in page.inner_text('#previewStatus') and page.evaluate("() => !document.getElementById('previewFrame').hasAttribute('srcdoc')"))
+        page.click('#previewOverlay .sheet-head [data-close="preview"]'); page.wait_for_selector('#previewOverlay', state='hidden')
+
+        # Pages 자동 활성화가 실패해도 저장소·파일은 그대로 만들어지고 안내 후 계속
+        page.click('#btnNewApp'); page.wait_for_selector('#newAppOverlay.open')
+        page.fill('#newAppName', 'nopages-demo')
+        reset_log()
+        page.click('#btnCreateApp')
+        page.wait_for_function("() => document.querySelector('#newAppStatus').textContent.includes('저장소 완성')", timeout=20000)
+        st_f = page.inner_text('#newAppStatus')
+        steps_f = page.inner_text('#newAppSteps')
+        gl_f = log()['gh']
+        check('Pages 활성화 실패해도 저장소·파일 커밋 완료(안내 후 계속)', 'Pages 자동 활성화는 실패했어요' in st_f and '앱은 그대로 만들어졌어요' in st_f and steps_f.count('✓') >= 9 and steps_f.count('!') == 1, st_f[:200])
+        check('실패 시에도 PWA 파일 8개 PUT · 저장소 링크 표시 · 라이브 링크 숨김', len([r for r in gl_f if r['method'] == 'PUT']) == 8 and page.is_visible('#newAppResult') and page.evaluate("() => document.getElementById('newAppLiveLink').hidden"))
+        check('Pages 실패 경로도 POST /pages 요청은 시도됨', any(r['method'] == 'POST' and r['path'] == '/repos/gukiya123-ship-it/nopages-demo/pages' for r in gl_f), str([r['path'] for r in gl_f if r['method'] == 'POST'])[:200])
+        page.click('#newAppOverlay .sheet-head [data-close="newapp"]'); page.wait_for_selector('#newAppOverlay', state='hidden')
+        page.wait_for_selector('#ghFileList .gh-row', timeout=8000)
+
+        # ───────────────── 31. 새 앱 만들기(안드로이드 APK) · 고정 서명키 + Drive 워크플로 ─────────────────
+        print('[31] 새 앱 만들기(APK) · 워크플로 템플릿')
+        page.click('#btnNewApp'); page.wait_for_selector('#newAppOverlay.open')
+        page.fill('#newAppName', 'my-apk-app')
+        page.click('#newAppTypeChips [data-apptype="apk"]')
+        check('APK 유형 선택 → 안내 · 비공개 기본', page.locator('#newAppTypeChips .chip.on').inner_text() == '안드로이드 APK' and page.locator('#newAppVisChips .chip.on').inner_text() == '비공개' and 'build-apk-drive.yml' in page.inner_text('#newAppWhat'), page.inner_text('#newAppWhat')[:150])
+        check_layout(page, '새 앱 만들기 APK')
+        reset_log()
+        page.click('#btnCreateApp')
+        page.wait_for_function("() => document.querySelector('#newAppStatus').textContent.includes('저장소 완성')", timeout=20000)
+        gl = log()['gh']
+        cr = [r for r in gl if r['method'] == 'POST' and r['path'] == '/user/repos']
+        check('APK 저장소: POST /user/repos 비공개', len(cr) == 1 and cr[0].get('name') == 'my-apk-app' and cr[0].get('private') is True, json.dumps(cr)[:200])
+        check('APK 저장소는 Pages 활성화 요청 없음', not any(r['method'] == 'POST' and r['path'].endswith('/pages') for r in gl))
+        puts = [r for r in gl if r['method'] == 'PUT']
+        paths = sorted(r['path'].split('/contents/')[1] for r in puts)
+        apk_expected = ['.gitignore', '.github/workflows/build-apk-drive.yml', 'README.md', 'app/build.gradle.kts', 'app/src/main/AndroidManifest.xml', 'app/src/main/assets/index.html', 'app/src/main/java/com/example/myapkapp/MainActivity.java', 'app/src/main/res/values/strings.xml', 'build.gradle.kts', 'gradle.properties', 'settings.gradle.kts']
+        check('APK 검증 프로젝트 + 워크플로 파일 11개 커밋', paths == sorted(apk_expected), str(paths)[:400])
+        wf_t = ''
+        for r in puts:
+            if r['path'].endswith('/contents/.github/workflows/build-apk-drive.yml'):
+                wf_t = _b64p.b64decode(r['content_b64']).decode('utf-8')
+        try:
+            import yaml as _yaml
+            wf_d = _yaml.safe_load(wf_t) if wf_t else {}
+        except Exception as _ye:
+            wf_d = {}
+            print('   yaml parse error:', _ye)
+        steps = ((wf_d.get('jobs') or {}).get('apk') or {}).get('steps', []) if wf_d else []
+        auth_step = [s for s in steps if s.get('uses') == 'google-github-actions/auth@v2']
+        check('워크플로 YAML 파싱 OK · jobs.apk', bool(wf_d) and 'apk' in (wf_d.get('jobs') or {}), str(list((wf_d.get('jobs') or {}).keys()) if wf_d else None))
+        check('고정 서명키 시크릿 4종 규약(RELEASE_*)', all(x in wf_t for x in ['secrets.RELEASE_KEYSTORE_BASE64', 'secrets.RELEASE_STORE_PASSWORD', 'secrets.RELEASE_KEY_ALIAS', 'secrets.RELEASE_KEY_PASSWORD']))
+        check('시크릿 미설정 시 debug 빌드 안전 분기(assembleRelease/assembleDebug)', 'assembleRelease' in wf_t and 'assembleDebug' in wf_t and "env.HAS_KEYSTORE == 'true'" in wf_t and 'RELEASE_STORE_FILE' in wf_t)
+        check('Google Drive: google-github-actions/auth@v2 + multipart + GDRIVE 시크릿/변수 + 스킵 안내', len(auth_step) == 1 and auth_step[0].get('if') == "env.HAS_GDRIVE == 'true'" and auth_step[0].get('with', {}).get('credentials_json') == '${{ secrets.GDRIVE_SA_JSON }}' and 'upload/drive/v3/files?uploadType=multipart' in wf_t and 'vars.GDRIVE_FOLDER_ID' in wf_t and "env.HAS_GDRIVE != 'true'" in wf_t, json.dumps(auth_step)[:200])
+        check('워크플로에 실제 비밀값 없음(시크릿 참조만)', not _re.search(r'ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|vapi-[A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----', wf_t))
+        check('APK 완성 안내 문구(RELEASE_* · GDRIVE_*)', 'RELEASE_' in page.inner_text('#newAppStatus') and 'GDRIVE_' in page.inner_text('#newAppStatus'), page.inner_text('#newAppStatus')[:200])
+        page.click('#newAppOverlay .sheet-head [data-close="newapp"]'); page.wait_for_selector('#newAppOverlay', state='hidden')
+        page.wait_for_selector('#ghFileList .gh-row', timeout=8000)
+        cs_link2 = page.evaluate("() => document.getElementById('ghCodespacesLink').href")
+        check('Codespaces 링크가 새 APK 저장소로 갱신', cs_link2 == 'https://codespaces.new/gukiya123-ship-it/my-apk-app', cs_link2)
+
+        # ───────────────── 32. 기존 저장소에 워크플로 추가 · Pages 미설정 안내 ─────────────────
+        print('[32] 기존 저장소 워크플로 추가 · Pages 상태')
+        page.select_option('#ghRepoSelect', REPO)
+        page.wait_for_selector('#ghFileList .gh-row', timeout=8000)
+        check('저장소 변경 시 Pages 안내·라이브 링크 초기화', page.inner_text('#ghPagesStatus') == '' and page.evaluate("() => document.getElementById('ghLiveLink').hidden"))
+        reset_log()
+        page.click('#btnGhWorkflowAdd')
+        page.wait_for_function("() => document.querySelector('#ghWorkflowStatus').textContent.includes('워크플로 추가 완료')", timeout=10000)
+        puts = [r for r in log()['gh'] if r['method'] == 'PUT']
+        wf_t2 = _b64p.b64decode(puts[0]['content_b64']).decode('utf-8') if puts else ''
+        check('워크플로 추가: demo에 .github/workflows/build-apk-drive.yml PUT', len(puts) == 1 and puts[0]['path'] == '/repos/%s/contents/.github/workflows/build-apk-drive.yml' % REPO and 'workflow' in puts[0]['message'], str([r['path'] for r in puts]))
+        check('기존 저장소 워크플로도 APP_NAME=demo · Drive 스킵 분기 포함', "APP_NAME: 'demo'" in wf_t2 and "if: env.HAS_GDRIVE == 'true'" in wf_t2 and 'secrets.GDRIVE_SA_JSON' in wf_t2 and 'assembleDebug' in wf_t2)
+        check('워크플로 상태 문구', '워크플로 추가 완료' in page.inner_text('#ghWorkflowStatus') and 'build-apk-drive.yml' in page.inner_text('#ghWorkflowStatus'), page.inner_text('#ghWorkflowStatus'))
+        page.click('#btnPagesCheck')
+        page.wait_for_function("() => document.querySelector('#ghPagesStatus').textContent.includes('아직 활성화되지 않았어요')", timeout=8000)
+        check('Pages 미설정 저장소 → 안내 · 라이브 링크 숨김', page.evaluate("() => document.getElementById('ghLiveLink').hidden") and '아직 활성화되지 않았어요' in page.inner_text('#ghPagesStatus'), page.inner_text('#ghPagesStatus'))
+        page.click('#githubOverlay .sheet-head [data-close="github"]'); page.wait_for_selector('#githubOverlay', state='hidden')
+
+        # ───────────────── 33. 음성 받아쓰기 (ko-KR) ─────────────────
+        print('[33] 음성 받아쓰기 버튼')
+        check('입력창에 마이크 버튼', page.is_visible('#btnMic'))
+        page.evaluate("""() => {
+          window.__srLog = [];
+          window.__lastSR = null;
+          function FakeSR() {
+            var self = this;
+            this.lang = ''; this.interimResults = false; this.continuous = false; this.started = 0; this.stopped = 0;
+            this.start = function () { self.started += 1; window.__srLog.push('start'); window.__lastSR = self; };
+            this.stop = function () { self.stopped += 1; window.__srLog.push('stop'); if (self.onend) self.onend(); };
+          }
+          try { Object.defineProperty(window, 'webkitSpeechRecognition', { value: FakeSR, configurable: true, writable: true }); } catch (e) { window.webkitSpeechRecognition = FakeSR; }
+          try { Object.defineProperty(window, 'SpeechRecognition', { value: undefined, configurable: true, writable: true }); } catch (e) { window.SpeechRecognition = undefined; }
+        }""")
+        page.fill('#input', '')
+        page.click('#btnMic')
+        page.wait_for_timeout(150)
+        sr = page.evaluate("() => ({ lang: window.__lastSR && window.__lastSR.lang, interim: window.__lastSR && window.__lastSR.interimResults, started: window.__lastSR && window.__lastSR.started, cls: document.getElementById('btnMic').className, pressed: document.getElementById('btnMic').getAttribute('aria-pressed'), toast: document.getElementById('toast').hidden ? '' : document.getElementById('toast').textContent })")
+        check('마이크 클릭 → SpeechRecognition ko-KR 시작 · 듣는 중 표시', sr['lang'] == 'ko-KR' and sr['interim'] is True and sr['started'] == 1 and 'listening' in sr['cls'] and sr['pressed'] == 'true' and 'ko-KR' in sr['toast'], json.dumps(sr, ensure_ascii=False))
+        page.evaluate("""() => { const r0 = [{ transcript: '리드미 고쳐줘' }]; r0.isFinal = true; window.__lastSR.onresult({ results: [r0] }); }""")
+        check('음성 결과 → 입력창에 받아쓰기', page.input_value('#input') == '리드미 고쳐줘', page.input_value('#input'))
+        page.evaluate("""() => { const r0 = [{ transcript: '리드미 고쳐줘' }]; r0.isFinal = true; const r1 = [{ transcript: '커밋해' }]; r1.isFinal = false; window.__lastSR.onresult({ results: [r0, r1] }); }""")
+        check('중간(interim) 결과도 입력창에 반영', page.input_value('#input') == '리드미 고쳐줘 커밋해', page.input_value('#input'))
+        page.click('#btnMic')
+        page.wait_for_timeout(150)
+        sr2 = page.evaluate("() => ({ stopped: window.__lastSR.stopped, cls: document.getElementById('btnMic').className, pressed: document.getElementById('btnMic').getAttribute('aria-pressed'), toast: document.getElementById('toast').hidden ? '' : document.getElementById('toast').textContent })")
+        check('다시 누르면 중지 · 듣는 중 표시 해제', sr2['stopped'] == 1 and 'listening' not in sr2['cls'] and sr2['pressed'] == 'false', json.dumps(sr2, ensure_ascii=False))
+        check('멈춰도 받아쓴 글자는 입력창에 유지', page.input_value('#input') == '리드미 고쳐줘 커밋해')
+        page.fill('#input', '')
+        page.evaluate("""() => {
+          try { Object.defineProperty(window, 'webkitSpeechRecognition', { value: undefined, configurable: true, writable: true }); } catch (e) { window.webkitSpeechRecognition = undefined; }
+          try { Object.defineProperty(window, 'SpeechRecognition', { value: undefined, configurable: true, writable: true }); } catch (e) { window.SpeechRecognition = undefined; }
+        }""")
+        page.click('#btnMic')
+        page.wait_for_timeout(120)
+        tst = page.evaluate("() => document.getElementById('toast').hidden ? '' : document.getElementById('toast').textContent")
+        check('미지원 브라우저 → 깔끔한 안내 토스트', '지원하지 않' in tst and not page.evaluate("() => document.getElementById('btnMic').classList.contains('listening')"), tst)
+        page.wait_for_timeout(2300)
+        no_secret_leak(page, 'v1.3.0 기능 전부 뒤')
+
         # ───────────────── 25. 최종 보안 · 레이아웃 ─────────────────
         print('[25] 최종 보안 · 레이아웃')
         page.click('#btnSettings'); page.wait_for_selector('#settingsOverlay.open')
@@ -1047,8 +1429,8 @@ def main():
         page.click('#settingsOverlay .sheet-foot [data-close="settings"]'); page.wait_for_selector('#settingsOverlay', state='hidden')
         keys_ls = page.evaluate("() => Object.keys(localStorage).sort()")
         check('localStorage 키: 설정·세션·비용·프로젝트·업데이트만 (미디어 결과 미저장)', keys_ls in (['codeStudio.projects.v1', 'codeStudio.sessions.v1', 'codeStudio.settings.v1', 'codeStudio.usage.v1'], ['codeStudio.sessions.v1', 'codeStudio.settings.v1', 'codeStudio.usage.v1']), str(keys_ls))
-        no_secret_leak(page, 'v1.2.0 미디어 후 최종')
-        check_layout(page, 'v1.2.0 최종')
+        no_secret_leak(page, 'v1.3.0 미디어 후 최종')
+        check_layout(page, 'v1.3.0 최종')
         page.screenshot(path=os.path.join(ART, 'test-15-final.png'))
 
         # 페이지 오류 확인 (오프라인 리로드 중 낸 콘솔 오류는 제외)
