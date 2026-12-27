@@ -3,7 +3,7 @@
 (function (global) {
   'use strict';
 
-  var APP_VERSION = '1.1.0';
+  var APP_VERSION = '1.2.0';
   var APP_NAME = 'Code Studio';
 
   var STORAGE_KEYS = {
@@ -18,6 +18,9 @@
   var MAX_AUTOFIX = 3;
   var MAX_IMAGES = 4;
   var IMAGE_MAX_SIDE = 1280;
+  var MAX_TOTAL_IMAGES = 10; // 비전 모델 최대 10장 (사진 4장 + 영상 프레임)
+  var VIDEO_FRAMES = 6; // 영상에서 자동 추출하는 핵심 프레임 수 (4~8)
+  var FRAME_MAX_SIDE = 960;
 
   /* 추정 단가 (USD / 1M tokens). Venice 대시보드 청구액은 여기서 조금 다를 수 있는 추정치다. */
   var PRICING = {
@@ -100,6 +103,9 @@
   global.CS.MAX_AUTOFIX = MAX_AUTOFIX;
   global.CS.MAX_IMAGES = MAX_IMAGES;
   global.CS.IMAGE_MAX_SIDE = IMAGE_MAX_SIDE;
+  global.CS.MAX_TOTAL_IMAGES = MAX_TOTAL_IMAGES;
+  global.CS.VIDEO_FRAMES = VIDEO_FRAMES;
+  global.CS.FRAME_MAX_SIDE = FRAME_MAX_SIDE;
   global.CS.PRICING = PRICING;
   global.CS.DEFAULT_SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT;
 })(window);

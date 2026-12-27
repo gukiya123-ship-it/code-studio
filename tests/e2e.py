@@ -50,13 +50,60 @@ def check(name, cond, detail=''):
 
 def log():
     with M.LOCK:
-        return {'llm': list(M.LLM_LOG), 'gh': list(M.GH_LOG)}
+        return {'llm': list(M.LLM_LOG), 'gh': list(M.GH_LOG), 'media': list(M.MEDIA_LOG)}
 
 
 def reset_log():
     with M.LOCK:
         M.LLM_LOG.clear()
         M.GH_LOG.clear()
+        M.MEDIA_LOG.clear()
+        M.VIDEO_QUEUE.clear()
+
+
+def make_sample_webm(path):
+    """Playwright Chromium의 MediaRecorder(VP9)로 작은 테스트 영상을 만든다 (별도 프로세스 · 외부 다운로드 없음)."""
+    import subprocess
+    script = os.path.join(ART, '_gen_webm.py')
+    code = r'''import sys, base64
+from playwright.sync_api import sync_playwright
+JS = """async () => {
+  const c = document.createElement('canvas'); c.width = 320; c.height = 180; const ctx = c.getContext('2d');
+  const stream = c.captureStream(12);
+  const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp9') ? 'video/webm;codecs=vp9' : 'video/webm';
+  const rec = new MediaRecorder(stream, { mimeType: mime }); const chunks = [];
+  rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  const done = new Promise(r => rec.onstop = r); rec.start();
+  for (let i = 0; i < 24; i++) {
+    ctx.fillStyle = `rgb(${20 + i * 8},40,${160 - i * 5})`; ctx.fillRect(0, 0, 320, 180);
+    ctx.fillStyle = '#facc15'; ctx.fillRect(20 + i * 10, 60, 50, 70);
+    ctx.fillStyle = '#fff'; ctx.font = '16px sans-serif'; ctx.fillText('f' + i, 8, 22);
+    await new Promise(r => setTimeout(r, 50));
+  }
+  rec.stop(); await done;
+  const blob = new Blob(chunks, { type: 'video/webm' });
+  const buf = new Uint8Array(await blob.arrayBuffer());
+  let s = ''; for (let i = 0; i < buf.length; i += 8192) s += String.fromCharCode.apply(null, buf.subarray(i, i + 8192));
+  return { mime, size: buf.length, b64: btoa(s) };
+}"""
+with sync_playwright() as p:
+    b = p.chromium.launch()
+    pg = b.new_page()
+    out = pg.evaluate(JS)
+    b.close()
+open(sys.argv[1], 'wb').write(base64.b64decode(out['b64']))
+'''
+    try:
+        with open(script, 'w') as f:
+            f.write(code)
+        r = subprocess.run([sys.executable, script, path], capture_output=True, timeout=90)
+        if r.returncode != 0:
+            print('  (sample webm 생성 실패:', r.stderr.decode()[:200], ')')
+            return False
+        return os.path.exists(path) and os.path.getsize(path) > 1000
+    except Exception as e:
+        print('  (sample webm 생성 실패:', e, ')')
+        return False
 
 
 def send(page, text):
@@ -125,6 +172,11 @@ def no_secret_leak(page, where, allow_sessions=False):
 
 
 def main():
+    sample_webm = os.path.join(ART, 'sample-video.webm')
+    webm_ok = make_sample_webm(sample_webm)
+    if webm_ok:
+        with open(sample_webm, 'rb') as f:
+            M.VIDEO_BYTES = f.read()
     M.serve(M.StaticHandler, PAGE_PORT, 'page')
     M.serve(M.LlmHandler, LLM_PORT, 'llm')
     M.serve(M.GhHandler, GH_PORT, 'gh')
@@ -159,7 +211,7 @@ def main():
           const keys = await caches.keys();
           return { scope: reg.scope, active: !!(reg.active), keys };
         }""")
-        check('서비스 워커 활성화 + 캐시 code-studio-v1.1.0', sw_ready['active'] and 'code-studio-v1.1.0' in sw_ready['keys'], json.dumps(sw_ready))
+        check('서비스 워커 활성화 + 캐시 code-studio-v1.2.0', sw_ready['active'] and 'code-studio-v1.2.0' in sw_ready['keys'], json.dumps(sw_ready))
         sw_fetch = page.evaluate("""async () => {
           const r = await fetch('./sw.js'); const m = await fetch('./manifest.webmanifest');
           const mj = await m.json();
@@ -549,8 +601,8 @@ def main():
         page.wait_for_selector('#settingsOverlay.open')
         page.click('#btnCheckUpdate')
         page.wait_for_function("() => document.querySelector('#updateStatus').textContent.includes('최신 버전')", timeout=8000)
-        check('업데이트 확인 → 최신 버전 안내', 'v1.1.0' in page.inner_text('#updateStatus'), page.inner_text('#updateStatus'))
-        check('정보 섹션 버전', page.inner_text('#aboutVersion') == 'v1.1.0')
+        check('업데이트 확인 → 최신 버전 안내', 'v1.2.0' in page.inner_text('#updateStatus'), page.inner_text('#updateStatus'))
+        check('정보 섹션 버전', page.inner_text('#aboutVersion') == 'v1.2.0')
         page.click('#settingsOverlay .sheet-foot [data-close="settings"]')
 
         # ───────────────── 13. 오프라인 캐시
@@ -835,7 +887,169 @@ def main():
         check('히스토리 “이 저장소” 필터 동작', repo_items >= 1 and all_items >= repo_items)
         check_layout(page, '프로젝트 메모 · 히스토리')
         page.click('#historyOverlay .drawer-head [data-close="history"]'); page.wait_for_selector('#historyOverlay', state='hidden')
-        no_secret_leak(page, 'v1.1.0 최종')
+        no_secret_leak(page, 'v1.2.0 최종')
+
+        # ───────────────── 21. Venice 이미지 생성 · 편집 (Private 모델) ─────────────────
+        print('[21] Venice 이미지 생성 · 편집 (Private 모델)')
+        media_base = f'http://127.0.0.1:{LLM_PORT}/venice-media'
+        page.click('#btnSettings'); page.wait_for_selector('#settingsOverlay.open')
+        page.click('#advVeniceMedia summary')
+        page.fill('#setVeniceMediaBase', media_base)
+        page.press('#setVeniceMediaBase', 'Tab')
+        page.wait_for_timeout(150)
+        check('설정: Venice 미디어 API 주소 저장', page.evaluate("() => JSON.parse(localStorage.getItem('codeStudio.settings.v1')).veniceMediaBase") == media_base)
+        page.click('#settingsOverlay .sheet-foot [data-close="settings"]'); page.wait_for_selector('#settingsOverlay', state='hidden')
+        page.click('#btnMedia'); page.wait_for_selector('#mediaOverlay.open')
+        check('미디어 시트 열림 (이미지 탭 · Venice 키 있음)', page.is_visible('#mediaImagePanel') and page.is_hidden('#mediaKeyWarn'))
+        img_opts = page.evaluate("() => Array.from(document.querySelectorAll('#imgModel option')).map(o => ({v: o.value, t: o.textContent}))")
+        img_ids = [o['v'] for o in img_opts]
+        private_expected = ['chroma', 'wai-Illustrious', 'lustify-v8', 'lustify-v7', 'lustify-sdxl', 'z-image-turbo', 'venice-sd35', 'krea-2-turbo', 'grok-imagine-image', 'hunyuan-image-v3', 'grok-imagine-image-2-0']
+        check('이미지 모델: Private 11개 전부 · Anonymized 0개', img_ids == private_expected, str(img_ids))
+        bad_models = ['flux-3-1-image-fast', 'pixverse-v7', 'muse-video-2', 'kling-v4-5-preview']
+        check('모델 옵션에 Private·가격 표시 · Anonymized 모델 없음', all('Private' in o['t'] and '$0.' in o['t'] for o in img_opts) and not any(b in img_ids for b in bad_models))
+        check('기본 모델 chroma · safe_mode false 기본 ON', page.input_value('#imgModel') == 'chroma' and page.is_checked('#imgSafeOff'))
+        page.fill('#imgPrompt', 'a neon city at night')
+        page.select_option('#imgAspect', '16:9')
+        reset_log()
+        u_before = page.evaluate("() => JSON.parse(localStorage.getItem('codeStudio.usage.v1')).todayUsd")
+        page.click('#btnImgGenerate')
+        page.wait_for_selector('#imgResult .media-item', timeout=10000)
+        page.wait_for_function("() => document.querySelector('#imgGenStatus').textContent.includes('완료')", timeout=8000)
+        gen = [r for r in log()['media'] if r['path'] == '/image/generate']
+        check('이미지 생성 요청: chroma · 1280×720 · safe_mode false · Bearer 키', len(gen) == 1 and gen[0]['model'] == 'chroma' and gen[0]['width'] == 1280 and gen[0]['height'] == 720 and gen[0]['safe_mode'] is False and gen[0]['auth'].startswith('Bearer ') and gen[0]['prompt'] == 'a neon city at night', json.dumps(gen[0] if gen else {}, ensure_ascii=False)[:300])
+        check('이미지 결과 2장 + 완료·가격 문구', page.locator('#imgResult img').count() == 2 and '$0.01' in page.inner_text('#imgGenStatus'))
+        with page.expect_download() as dl:
+            page.locator('#imgResult a[download]').first.click()
+        d = dl.value
+        d.save_as(os.path.join(ART, 'download-image.png'))
+        check('이미지 저장 다운로드(venice-chroma-…)', d.suggested_filename.startswith('venice-chroma-') and os.path.getsize(os.path.join(ART, 'download-image.png')) > 50, d.suggested_filename)
+        u_after = page.evaluate("() => JSON.parse(localStorage.getItem('codeStudio.usage.v1')).todayUsd")
+        check('이미지 비용($0.01) 오늘 비용에 누적', u_after > u_before + 0.005, f'{u_before} -> {u_after}')
+        page.screenshot(path=os.path.join(ART, 'test-10-media-image.png'))
+        check_layout(page, '미디어 · 이미지 결과')
+        # 해상도 티어 모델(grok-imagine-image): aspect_ratio + resolution · safe_mode 토글
+        page.select_option('#imgModel', 'grok-imagine-image')
+        check('grok 모델: 해상도 선택 표시(1K/2K)', page.is_visible('#imgResWrap') and page.input_value('#imgRes') == '1K')
+        reset_log()
+        page.fill('#imgPrompt', 'sunset over han river')
+        page.uncheck('#imgSafeOff')
+        page.click('#btnImgGenerate')
+        page.wait_for_function("() => document.querySelector('#imgGenStatus').textContent.includes('완료') && document.querySelectorAll('#imgResult img').length === 2", timeout=10000)
+        gen = [r for r in log()['media'] if r['path'] == '/image/generate']
+        check('해상도 티어 요청: aspect_ratio 16:9 · resolution 1K · safe_mode true', len(gen) == 1 and gen[0]['model'] == 'grok-imagine-image' and gen[0]['aspect_ratio'] == '16:9' and gen[0]['resolution'] == '1K' and gen[0]['safe_mode'] is True and gen[0]['width'] is None, json.dumps(gen[0] if gen else {}, ensure_ascii=False)[:250])
+        page.check('#imgSafeOff')
+        # 편집 (사진 1장 + 지시문 → /image/edit 원본 이미지 응답)
+        reset_log()
+        page.click('#imgModeChips [data-imgmode="edit"]')
+        page.wait_for_selector('#imgEditPanel', state='visible')
+        edit_opts = page.evaluate("() => Array.from(document.querySelectorAll('#editModel option')).map(o => o.value)")
+        check('편집 모델: Private 4개 · 기본 qwen-edit-uncensored', edit_opts == ['qwen-edit-uncensored', 'firered-image-edit', 'grok-imagine-edit', 'grok-imagine-image-2-0-edit'] and page.input_value('#editModel') == 'qwen-edit-uncensored', str(edit_opts))
+        page.set_input_files('#imgEditInput', img_paths[1])
+        page.wait_for_selector('#editPreview img', timeout=8000)
+        page.fill('#imgEditPrompt', 'make it snowy night')
+        page.click('#btnImgEdit')
+        page.wait_for_selector('#imgEditResult .media-item', timeout=10000)
+        ed = [r for r in log()['media'] if r['path'] == '/image/edit']
+        check('이미지 편집 요청: data URL 사진 · qwen-edit-uncensored · safe_mode false', len(ed) == 1 and ed[0]['model'] == 'qwen-edit-uncensored' and ed[0]['prompt'] == 'make it snowy night' and ed[0]['safe_mode'] is False and ed[0]['image_prefix'].startswith('data:image/jpeg;base64,') and ed[0]['image_len'] > 1000, json.dumps({k: ed[0][k] for k in ('model', 'prompt', 'safe_mode', 'image_prefix', 'image_len')} if ed else {}, ensure_ascii=False))
+        check('편집 결과 표시(png) · 완료·가격 문구', page.locator('#imgEditResult img').count() == 1 and page.evaluate("() => document.querySelector('#imgEditResult img').src.startsWith('data:image/png;base64,')") and '$0.04' in page.inner_text('#imgEditStatus'), page.inner_text('#imgEditStatus'))
+        page.screenshot(path=os.path.join(ART, 'test-11-media-edit.png'))
+        check_layout(page, '미디어 · 이미지 편집')
+
+        # ───────────────── 22. Venice 영상: 견적 → 확인 → queue → retrieve 폴링 ─────────────────
+        print('[22] Venice 영상: quote → 확인 → queue → retrieve')
+        page.click('#mediaTabVideo')
+        page.wait_for_selector('#mediaVideoPanel', state='visible')
+        vid_opts = page.evaluate("() => Array.from(document.querySelectorAll('#vidModel option')).map(o => o.value)")
+        check('영상 모델: Private 15개만 (Anonymized 제외)', len(vid_opts) == 15 and 'longcat-distilled-text-to-video' in vid_opts and not any(b in vid_opts for b in bad_models), str(vid_opts))
+        vt = page.inner_text('#vidModel')
+        check('영상 옵션에 Private·가격 표시', 'Private' in vt and '$0.09 / 5s · 720p' in vt and '무검열' in vt)
+        check('기본 영상 모델 longcat-distilled · 5s · 720p · 16:9', page.input_value('#vidModel') == 'longcat-distilled-text-to-video' and page.input_value('#vidDuration') == '5s' and page.input_value('#vidRes') == '720p' and page.input_value('#vidAspect') == '16:9')
+        page.fill('#vidPrompt', 'a drone shot over a misty mountain valley')
+        reset_log()
+        page.click('#btnVidQuote')
+        page.wait_for_selector('#vidQuoteBox', state='visible', timeout=8000)
+        qtxt = page.inner_text('#vidQuoteBox')
+        check('무료 견적 표시: $0.09 · 모델 · 조건 · 아직 차감 없음', '$0.09' in qtxt and 'Longcat Distilled' in qtxt and '5s' in qtxt and '720p' in qtxt and '아직 차감되지 않았어요' in page.inner_text('#vidStatus'), qtxt[:200])
+        check('견적 후 “이 가격으로 생성 ($0.09)” 확인 버튼', page.is_visible('#btnVidQueue') and '$0.09' in page.inner_text('#btnVidQueue'))
+        check('견적 단계에서 queue 호출 0 (차감 없음)', len([r for r in log()['media'] if r['path'] == '/video/quote']) == 1 and len([r for r in log()['media'] if r['path'] == '/video/queue']) == 0)
+        page.select_option('#vidDuration', '10s')
+        check('조건을 바꾸면 견적 무효화(버튼·견적 숨김)', page.is_hidden('#btnVidQueue') and page.is_hidden('#vidQuoteBox'))
+        page.select_option('#vidDuration', '5s')
+        page.click('#btnVidQuote'); page.wait_for_selector('#btnVidQueue', state='visible')
+        u_before = page.evaluate("() => JSON.parse(localStorage.getItem('codeStudio.usage.v1')).todayUsd")
+        reset_log()
+        page.click('#btnVidQueue')
+        page.wait_for_selector('#vidResult video', timeout=20000)
+        page.wait_for_function("() => document.querySelector('#vidStatus').textContent.includes('완료')", timeout=8000)
+        ml = log()['media']
+        qs = [r for r in ml if r['path'] == '/video/queue']
+        rt = [r for r in ml if r['path'] == '/video/retrieve']
+        check('queue 요청: model·prompt·5s·720p·16:9', len(qs) == 1 and qs[0]['model'] == 'longcat-distilled-text-to-video' and qs[0]['prompt'] == 'a drone shot over a misty mountain valley' and qs[0]['duration'] == '5s' and qs[0]['resolution'] == '720p' and qs[0]['aspect_ratio'] == '16:9', json.dumps(qs[0] if qs else {}, ensure_ascii=False)[:250])
+        check('retrieve 폴링(PROCESSING → 완료) 2회 이상', len(rt) >= 2 and rt[0]['queue_id'] == 'q-mock-0001')
+        check('영상 미리보기 <video> + 저장 버튼', page.locator('#vidResult video').count() == 1 and page.evaluate("() => document.querySelector('#vidResult video').src.startsWith('blob:')") and '저장' in page.inner_text('#vidResult'))
+        u_after = page.evaluate("() => JSON.parse(localStorage.getItem('codeStudio.usage.v1')).todayUsd")
+        check('영상 비용($0.09) 오늘 비용에 누적', u_after > u_before + 0.05, f'{u_before} -> {u_after}')
+        with page.expect_download() as dl:
+            page.click('#vidResult [data-action="save-video"]')
+        d = dl.value
+        d.save_as(os.path.join(ART, 'download-video.webm'))
+        check('영상 저장 다운로드(venice-longcat-…)', d.suggested_filename.startswith('venice-longcat-distilled-text-to-video-') and os.path.getsize(os.path.join(ART, 'download-video.webm')) > 1000, d.suggested_filename)
+        page.screenshot(path=os.path.join(ART, 'test-12-media-video.png'))
+        check_layout(page, '미디어 · 영상 완료')
+
+        # ───────────────── 23. 미디어 일일 상한 차단 ─────────────────
+        print('[23] 미디어 일일 상한 차단')
+        page.click('#mediaOverlay .sheet-head [data-close="media"]'); page.wait_for_selector('#mediaOverlay', state='hidden')
+        page.click('#btnSettings'); page.wait_for_selector('#settingsOverlay.open')
+        page.fill('#setDailyLimit', '0.0001')
+        page.click('#settingsOverlay .sheet-foot [data-close="settings"]'); page.wait_for_selector('#settingsOverlay', state='hidden')
+        page.click('#btnMedia'); page.wait_for_selector('#mediaOverlay.open')
+        page.click('#mediaTabImage'); page.click('#imgModeChips [data-imgmode="gen"]')
+        reset_log()
+        page.fill('#imgPrompt', 'blocked test')
+        page.click('#btnImgGenerate')
+        page.wait_for_function("() => document.querySelector('#imgGenStatus').textContent.includes('비용 상한')", timeout=5000)
+        check('상한 도달 시 미디어 생성 차단(호출 0)', len(log()['media']) == 0 and '실행을 막았어요' in page.inner_text('#imgGenStatus'), page.inner_text('#imgGenStatus'))
+        page.click('#mediaOverlay .sheet-head [data-close="media"]'); page.wait_for_selector('#mediaOverlay', state='hidden')
+        page.click('#btnSettings'); page.wait_for_selector('#settingsOverlay.open')
+        page.fill('#setDailyLimit', '0.5')
+        page.click('#settingsOverlay .sheet-foot [data-close="settings"]'); page.wait_for_selector('#settingsOverlay', state='hidden')
+
+        # ───────────────── 24. 영상 업로드 → 핵심 프레임 추출 → 비전 전송 ─────────────────
+        print('[24] 영상 업로드 → 핵심 프레임 추출 → 비전 전송')
+        sample = sample_webm
+        ok_vid = webm_ok
+        check('테스트용 WebM 생성(MediaRecorder VP9)', ok_vid, sample)
+        if ok_vid:
+            page.click('#btnNew'); page.wait_for_selector('#welcome', state='visible')
+            reset_log()
+            page.set_input_files('#imageInput', sample)
+            page.wait_for_function("() => document.querySelectorAll('#attachRow .attach-item.frame').length === 6", timeout=20000)
+            f_txt = page.inner_text('#attachRow')
+            check('영상 1개 → 핵심 프레임 6장(4~8 범위) 자동 추출', page.locator('#attachRow .attach-item.frame').count() == 6 and '영상 프레임 6장' in f_txt, f_txt)
+            page.screenshot(path=os.path.join(ART, 'test-13-video-frames.png'))
+            check_layout(page, '영상 프레임 첨부')
+            page.fill('#input', '이 영상에서 무슨 일이 일어나는지 설명해 줘')
+            page.press('#input', 'Enter')
+            wait_text(page, '첨부한 이미지 6장을 확인했어요', timeout=15000)
+            wait_idle(page)
+            lg = log()['llm']
+            check('비전 요청: 영상 프레임 6장 image_url로 전송', len(lg) == 1 and lg[0]['last_user_images'] == 6 and lg[0]['last_image_prefix'].startswith('data:image/jpeg;base64,'), json.dumps({k: lg[-1][k] for k in ('last_user_images', 'last_image_prefix')} if lg else {}))
+            msgs_txt = page.inner_text('#messages')
+            check('사용자 말풍선: 🎬 sample-video.webm (6프레임) + 사진 6장', page.locator('.msg.user .msg-images img').count() == 6 and '🎬' in msgs_txt and 'sample-video.webm (6프레임)' in msgs_txt, msgs_txt[:200])
+            page.screenshot(path=os.path.join(ART, 'test-14-video-chat.png'))
+            check_layout(page, '영상 프레임 채팅')
+
+        # ───────────────── 25. 최종 보안 · 레이아웃 ─────────────────
+        print('[25] 최종 보안 · 레이아웃')
+        page.click('#btnSettings'); page.wait_for_selector('#settingsOverlay.open')
+        check('비용 섹션에 미디어 비용 반영', page.inner_text('#costToday') != '$0.0000', page.inner_text('#costToday'))
+        page.click('#settingsOverlay .sheet-foot [data-close="settings"]'); page.wait_for_selector('#settingsOverlay', state='hidden')
+        keys_ls = page.evaluate("() => Object.keys(localStorage).sort()")
+        check('localStorage 키: 설정·세션·비용·프로젝트·업데이트만 (미디어 결과 미저장)', keys_ls in (['codeStudio.projects.v1', 'codeStudio.sessions.v1', 'codeStudio.settings.v1', 'codeStudio.usage.v1'], ['codeStudio.sessions.v1', 'codeStudio.settings.v1', 'codeStudio.usage.v1']), str(keys_ls))
+        no_secret_leak(page, 'v1.2.0 미디어 후 최종')
+        check_layout(page, 'v1.2.0 최종')
+        page.screenshot(path=os.path.join(ART, 'test-15-final.png'))
 
         # 페이지 오류 확인 (오프라인 리로드 중 낸 콘솔 오류는 제외)
         real_errors = [e for e in errors if 'ERR_INTERNET_DISCONNECTED' not in e and 'Failed to load resource' not in e and 'net::ERR' not in e]

@@ -1,9 +1,44 @@
-# Code Studio (v1.1.0)
+# Code Studio (v1.2.0)
 
-폰에서 GitHub 저장소를 읽고, 고치고, 커밋하고, GitHub Actions 빌드·에러 로그·아티팩트(APK) 다운로드까지 하는 AI 코딩 PWA(설치형 웹앱)예요.
+폰에서 GitHub 저장소를 읽고, 고치고, 커밋하고, GitHub Actions 빌드·에러 로그·아티팩트(APK) 다운로드까지 하는 AI 코딩 PWA(설치형 웹앱)예요. v1.2.0부터 Venice **이미지 생성·편집**과 **영상 생성(견적 → 확인 → 폴링)**·**영상 업로드 프레임 인식**도 들어 있어요.
 
 - 라이브: https://gukiya123-ship-it.github.io/code-studio/
 - 순수 검정/다크 모드 · 390×844 모바일 기준 · 오프라인 캐시(PWA) · 자동 업데이트(버전 시트)
+
+## v1.2.0 추가 기능 — Venice 미디어 (Private 모델만)
+
+- **모델 목록**: `GET /models?type=image`(55개 중 `privacy:"private"` 11개), `?type=inpaint`(편집, private 4개), `?type=video`(199개 중 private 23개 → 텍스트→영상/이미지→영상 15개 큐레이션)만 고정. `flux-3-1-image-fast`·`pixverse-v7`·`muse-video-2`·`kling-v4-5-preview` 같은 Anonymized(외부 중계) 모델은 목록에서 제외.
+- **이미지 생성** (`POST /image/generate`): 모델·비율(픽셀 모델이면 16:9 → 1280×720 등 1280 이내)·해상도 티어(1K/2K)·네거티브 프롬프트·`safe_mode:false`(블러 해제, 기본 ON). 결과 저장/다운로드 + “편집으로 보내기”. 비용은 모델별 실측 단가($0.01~$0.09)로 오늘 비용에 누적.
+- **이미지 편집** (`POST /image/edit`): 사진 1장 + 수정 지시문 → 원본 이미지 바이트(png/jpeg/webp). Private 편집 모델 4개(기본 `qwen-edit-uncensored`, $0.04/편집).
+- **영상 생성** (`POST /video/quote` → 확인 → `POST /video/queue` → `POST /video/retrieve` 폴링): 1) 무료 견적으로 예상 비용 표시(차감 없음) → 2) “이 가격으로 생성 ($x)” 버튼을 눌러야만 큐에 넣고 비용 누적 → 3) 2초 간격 폴링(중단 버튼) → MP4/WebM 미리보기·저장. 조건을 바꿔면 견적은 자동으로 무효화됨. 일일 비용 한도에 도달하면 미디어 생성도 차단됨.
+- **영상 업로드 인식**: 채팅 첨부(📎)에서 MP4/MOV/WebM을 고르면 `<video>`+`<canvas>`로 핵심 프레임 4~8장(기본 6장, 960px JPEG)을 추출해 `image_url` 다중 이미지로 비전 모델에 전송. 사진 최대 4장 + 영상 프레임 합쳐 최대 10장.
+- **API 키**: Venice 프리셋의 API 키 칸(`localStorage`)을 그대로 써요. 고급 설정에서 미디어 API 주소만 바꿀 수 있어요(기본 `https://api.venice.ai/api/v1`).
+
+### v1.2.0 모델 표 (2026-12-27 실측)
+
+| 종류 | 모델 ID | 이름 | privacy | 가격(API 값) |
+|---|---|---|---|---|
+| 이미지 | `chroma` | Chroma | private · 무검열 | $0.01 |
+| 이미지 | `wai-Illustrious` | Anime (WAI) | private · 무검열 | $0.01 |
+| 이미지 | `lustify-v8` | Lustify v8 | private · 가장 무검열 | $0.01 |
+| 이미지 | `lustify-v7` / `lustify-sdxl` | Lustify v7 / SDXL | private · 무검열 | $0.01 |
+| 이미지 | `z-image-turbo` | Z-Image Turbo | private · 빠름 | $0.01 |
+| 이미지 | `venice-sd35` | Venice SD35 | private | $0.01 |
+| 이미지 | `krea-2-turbo` | Krea 2 Turbo | private · 무검열 | $0.04(1K) |
+| 이미지 | `grok-imagine-image` | Grok Imagine | private | $0.03(1K) |
+| 이미지 | `hunyuan-image-v3` | Hunyuan Image 3.0 | private · 무검열 | $0.09 |
+| 이미지 | `grok-imagine-image-2-0` | Grok Imagine 2.0 | private | $0.07(1K) |
+| 편집 | `qwen-edit-uncensored` | Qwen Edit Uncensored | private · 무검열 | $0.04/편집 |
+| 편집 | `firered-image-edit` | FireRed | private | $0.04/편집 |
+| 편집 | `grok-imagine-edit` / `grok-imagine-image-2-0-edit` | Grok Imagine / 2.0 | private | $0.03 / $0.07(1K) |
+| 영상 | `longcat-distilled-text-to-video` / `-image-to-video` | Longcat Distilled | private · 무검열 | $0.09 / 5s·720p |
+| 영상 | `minimax-h3-max-turbo-text-to-video` / `-image-to-video` | MiniMax H3 Max Turbo | private · 무검열 | $0.15 / 5s·480P·audio |
+| 영상 | `minimax-h3-max-text-to-video` / `-image-to-video` | MiniMax H3 Max | private · 무검열 | $0.30 / 5s·480P·audio |
+| 영상 | `longcat-text-to-video` / `longcat-image-to-video` | Longcat | private · 무검열 | $0.25 / 5s·720p |
+| 영상 | `grok-imagine-1-5-lite-text-to-video` / `-image-to-video` | Grok Imagine 1.5 Lite | private | $0.02 / $0.04 (1s·480p) |
+| 영상 | `grok-imagine-1-5-*-private` | Grok Imagine 1.5 | private | $0.09 / $0.10 (1s·480p) |
+| 영상 | `ovi-image-to-video` | Ovi | private · 무검열 | $0.22 / 5s·audio |
+| 영상 | `flux-3-max-text-to-video` / `-image-to-video` | Flux 3 Max | private | $1.28 / 5s·720p·audio |
 
 ## v1.1.0 추가 기능
 

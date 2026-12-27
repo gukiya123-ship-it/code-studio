@@ -194,6 +194,31 @@ button { cursor: pointer; }
 .restore-btn { align-self: flex-start; min-height: 34px; padding: 6px 12px; font-size: 12.5px; }
 .restore-confirm { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--line); padding-top: 8px; }
 .restore-confirm .btn-primary, .restore-confirm .btn-ghost { min-height: 36px; padding: 7px 14px; }
+
+/* ── v1.2.0 Venice 미디어(이미지·영상) · 영상 프레임 첨부 ── */
+.col { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.row .col select.field, .row .col input.field { width: 100%; min-width: 0; }
+.hint.warn { color: #ffcf8a; background: #2a2112; border: 1px solid #4a3a1c; border-radius: 10px; padding: 8px 10px; margin: 4px 0 8px; font-size: 12px; }
+.h2-sub { font-size: 11.5px; font-weight: 500; color: var(--muted); margin-left: 4px; }
+.sheet-body .chips { margin-bottom: 8px; }
+#mediaOverlay .field-label { margin-top: 8px; display: block; }
+#mediaOverlay select.field, #mediaOverlay textarea.field, #mediaOverlay input[type="text"], #mediaOverlay input[type="url"], #mediaOverlay input[type="file"] { width: 100%; }
+#mediaOverlay .row { margin-top: 4px; }
+.media-result { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.media-item { background: #141414; border: 1px solid var(--line); border-radius: 12px; padding: 8px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.media-item img { width: 100%; height: auto; border-radius: 8px; display: block; }
+.media-item video { width: 100%; max-height: 360px; border-radius: 8px; background: #000; display: block; }
+.media-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.media-actions a.btn-ghost { text-decoration: none; display: inline-flex; align-items: center; justify-content: center; }
+.btn-ghost.sm, .btn-primary.sm { min-height: 36px; padding: 7px 12px; font-size: 12.5px; }
+.edit-preview { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.edit-preview img { max-width: 100%; max-height: 180px; border-radius: 10px; border: 1px solid var(--line); align-self: flex-start; }
+.vid-flow { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.quote-box { background: #141414; border: 1px solid var(--line-2); border-radius: 12px; padding: 10px 12px; font-size: 13px; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
+.quote-box b { font-size: 17px; }
+.attach-badge { position: absolute; bottom: 2px; left: 2px; font-size: 9px; background: rgba(0, 0, 0, .72); color: #fff; padding: 1px 4px; border-radius: 6px; pointer-events: none; }
+.attach-item.frame { outline: 1px solid #3b4a5a; }
+.video-note { font-size: 11.5px; color: var(--text-2); }
 .msg.assistant { gap: 9px; align-items: flex-start; }
 .msg.assistant .avatar {
   flex: 0 0 auto; width: 28px; height: 28px; margin-top: 2px;

@@ -31,6 +31,7 @@
       models: {},
       veniceNoSystemPrompt: true,
       veniceMaxTokens: 16384,
+      veniceMediaBase: '',
       dailyLimitUsd: 0.5,
       autoFix: true,
       systemPrompt: CS.DEFAULT_SYSTEM_PROMPT,
@@ -60,6 +61,7 @@
     }
     if (typeof s.veniceNoSystemPrompt === 'boolean') out.veniceNoSystemPrompt = s.veniceNoSystemPrompt;
     if (typeof s.veniceMaxTokens === 'number' && isFinite(s.veniceMaxTokens)) out.veniceMaxTokens = s.veniceMaxTokens;
+    if (typeof s.veniceMediaBase === 'string') out.veniceMediaBase = s.veniceMediaBase.trim();
     if (typeof s.dailyLimitUsd === 'number' && isFinite(s.dailyLimitUsd) && s.dailyLimitUsd >= 0) out.dailyLimitUsd = s.dailyLimitUsd;
     if (typeof s.autoFix === 'boolean') out.autoFix = s.autoFix;
     if (s.models && typeof s.models === 'object') {
@@ -165,6 +167,14 @@
     usage: loadUsage(),
     projects: loadProjects(),
     histFilter: 'all',
+    media: {
+      tab: 'image', imgMode: 'gen',
+      imgModel: 'chroma', imgAspect: '1:1', imgRes: '1K', imgNegative: '', imgPrompt: '',
+      editModel: 'qwen-edit-uncensored', editImage: null, editPrompt: '',
+      vidModel: 'longcat-distilled-text-to-video', vidDuration: '5s', vidRes: '720p', vidAspect: '16:9', vidAudio: true, vidImage: null, vidPrompt: '',
+      quote: null, queued: null, polling: false, abortPoll: false,
+      imgBusy: false, editBusy: false, vidBusy: false
+    },
     gh: { tab: 'files', path: '', files: null, workflows: null, runs: null, loading: false, filesLoading: false, actionsLoading: false, error: '', currentFile: null, editing: false, commits: null }
   };
 
@@ -304,7 +314,14 @@
       'historyOverlay', 'btnDrawerNew', 'histFilter', 'historyList',
       'fileOverlay', 'fileTitle', 'fileMeta', 'fileView', 'fileEdit', 'btnFileEdit', 'fileMsg', 'btnFileCommit', 'fileStatus',
       'logOverlay', 'logTitle', 'logSummary', 'logView', 'logArtifacts', 'ghReleasesLink',
-      'updateOverlay', 'updateTitle', 'updateText', 'btnUpdateNow', 'btnUpdateLater'
+      'updateOverlay', 'updateTitle', 'updateText', 'btnUpdateNow', 'btnUpdateLater',
+      'btnMedia', 'setVeniceMediaBase',
+      'mediaOverlay', 'mediaTabImage', 'mediaTabVideo', 'mediaKeyWarn', 'mediaImagePanel', 'mediaVideoPanel',
+      'imgModeChips', 'imgGenPanel', 'imgEditPanel', 'imgModel', 'imgAspect', 'imgRes', 'imgResWrap', 'imgPrompt', 'imgNegative', 'imgSafeOff',
+      'btnImgGenerate', 'imgGenStatus', 'imgResult', 'editModel', 'imgEditInput', 'editPreview', 'imgEditPrompt', 'imgEditSafeOff',
+      'btnImgEdit', 'imgEditStatus', 'imgEditResult',
+      'vidModel', 'vidDuration', 'vidRes', 'vidAspect', 'vidAudio', 'vidAudioRow', 'vidImageWrap', 'vidImageInput', 'vidImagePreview',
+      'vidPrompt', 'btnVidQuote', 'vidQuoteBox', 'btnVidQueue', 'btnVidStop', 'vidStatus', 'vidResult'
     ].forEach(function (id) { el[id] = document.getElementById(id); });
   }
 
@@ -1011,11 +1028,12 @@
   }
 
   /* 사용자 메시지를 밀어 넣고 에이전트 루프를 한 턴 돌린다 (입력창·첨부 정리는 호출한 쪽에서) */
-  async function runAgentPrompt(session, text, images) {
+  async function runAgentPrompt(session, text, images, videoNote) {
     var m = { role: 'user', content: text, mid: uid(), ts: Date.now() };
     if (images && images.length) m.images = images;
+    if (videoNote) m.videoNote = videoNote;
     session.messages.push(m);
-    if (session.title === '새 대화') session.title = (text || '사진 첨부').replace(/\s+/g, ' ').slice(0, 32);
+    if (session.title === '새 대화') session.title = (text || (videoNote ? '🎬 ' + videoNote : '사진 첨부')).replace(/\s+/g, ' ').slice(0, 32);
     if (!session.repo && state.settings.gh.repo) session.repo = state.settings.gh.repo;
     session.updatedAt = Date.now();
     state.turnRound = 0;
@@ -1036,6 +1054,9 @@
   async function sendMessage(raw) {
     var text = String(raw == null ? '' : raw).trim();
     var images = state.attachments.map(function (a) { return a.dataUrl; });
+    var frameCounts = {};
+    state.attachments.forEach(function (a) { if (a.kind === 'frame') frameCounts[a.videoName || 'video'] = (frameCounts[a.videoName || 'video'] || 0) + 1; });
+    var videoNote = Object.keys(frameCounts).map(function (n) { return n + ' (' + frameCounts[n] + '프레임)'; }).join(', ');
     if (!text && !images.length) return;
     if (state.busy) return;
     var session = currentSession();
@@ -1044,7 +1065,7 @@
     if (images.length) { state.attachments = []; renderAttachRow(); }
     el.input.value = '';
     autoGrow();
-    await runAgentPrompt(session, text, images.length ? images : null);
+    await runAgentPrompt(session, text, images.length ? images : null, videoNote);
   }
 
   async function confirmWrite() {
@@ -1199,35 +1220,52 @@
   async function addAttachmentFiles(fileList) {
     var files = Array.prototype.slice.call(fileList || []);
     if (!files.length) return;
-    var room = CS.MAX_IMAGES - state.attachments.length;
-    if (room <= 0) { toast('사진은 최대 ' + CS.MAX_IMAGES + '장까지 붙일 수 있어요'); return; }
-    var dropped = 0;
-    for (var i = 0; i < files.length && room > 0; i++) {
+    var dropped = 0, rejected = 0;
+    for (var i = 0; i < files.length; i++) {
       var f = files[i];
-      if (f.type && f.type.indexOf('image/') !== 0) continue;
+      var isVideo = (f.type && f.type.indexOf('video/') === 0) || /\.(mp4|mov|webm|m4v)$/i.test(f.name || '');
+      if (isVideo) {
+        // 영상 → <video>+<canvas>로 핵심 프레임 4~8장 추출
+        var room = CS.MAX_TOTAL_IMAGES - state.attachments.length;
+        if (room < 4) { toast('이미지는 최대 ' + CS.MAX_TOTAL_IMAGES + '장까지 보낼 수 있어요 (' + Math.max(0, room) + '자리 남음)'); rejected++; continue; }
+        try {
+          toast('영상에서 핵심 프레임을 뽑는 중…');
+          var vf = await CS.veniceMedia.extractVideoFrames(f, Math.min(CS.VIDEO_FRAMES, 8, room), CS.FRAME_MAX_SIDE);
+          vf.frames.forEach(function (fr, k) {
+            state.attachments.push({ id: uid(), dataUrl: fr.dataUrl, width: fr.width, height: fr.height, kind: 'frame', videoName: f.name || 'video', t: fr.t, frameIndex: k });
+          });
+          toast('영상 ' + (f.name || '') + ' → 핵심 프레임 ' + vf.frames.length + '장 추출 (' + (Math.round(vf.duration * 10) / 10) + '초)');
+        } catch (e) { dropped++; toast(e.message || '영상을 읽지 못했어요'); }
+        continue;
+      }
+      if (f.type && f.type.indexOf('image/') !== 0) { rejected++; continue; }
+      var photoCount = state.attachments.filter(function (a) { return a.kind !== 'frame'; }).length;
+      if (photoCount >= CS.MAX_IMAGES) { toast('사진은 최대 ' + CS.MAX_IMAGES + '장까지 첨부돼요'); rejected++; continue; }
+      if (state.attachments.length >= CS.MAX_TOTAL_IMAGES) { toast('이미지는 최대 ' + CS.MAX_TOTAL_IMAGES + '장까지 보낼 수 있어요'); rejected++; continue; }
       try {
         var r = await fileToResizedDataUrl(f);
-        state.attachments.push({ id: uid(), dataUrl: r.dataUrl, width: r.width, height: r.height, name: f.name || 'image.jpg' });
-        room--;
+        state.attachments.push({ id: uid(), dataUrl: r.dataUrl, width: r.width, height: r.height, name: f.name || 'image.jpg', kind: 'image' });
       } catch (e) { dropped++; }
     }
-    if (files.length > CS.MAX_IMAGES - state.attachments.length && state.attachments.length >= CS.MAX_IMAGES) { /* 넘침은 아래 토스트로 안내 */ }
     if (dropped) toast(dropped + '장을 읽지 못했어요');
-    else if (state.attachments.length >= CS.MAX_IMAGES) toast('사진은 최대 ' + CS.MAX_IMAGES + '장까지 첨부돼요');
     renderAttachRow();
   }
 
   function renderAttachRow() {
     if (!el.attachRow) return;
     var list = state.attachments;
+    var frames = list.filter(function (a) { return a.kind === 'frame'; });
+    var photoCount = list.length - frames.length;
     el.attachRow.hidden = !list.length;
     el.attachRow.innerHTML = list.map(function (a) {
-      return '<div class="attach-item" data-attach-id="' + esc(a.id) + '">' +
-        '<img src="' + esc(a.dataUrl) + '" alt="첨부 사진">' +
+      var isFrame = a.kind === 'frame';
+      var badge = isFrame ? '<span class="attach-badge">▶ ' + esc(String(Math.round((a.t || 0) * 10) / 10)) + 's</span>' : '';
+      return '<div class="attach-item' + (isFrame ? ' frame' : '') + '" data-attach-id="' + esc(a.id) + '" title="' + esc(isFrame ? (a.videoName || 'video') : (a.name || '사진')) + '">' +
+        '<img src="' + esc(a.dataUrl) + '" alt="' + (isFrame ? '영상 프레임' : '첨부 사진') + '">' + badge +
         '<button type="button" class="attach-x" data-action="remove-attach" data-id="' + esc(a.id) + '" aria-label="첨부 삭제">✕</button>' +
         '</div>';
     }).join('') +
-      '<span class="attach-count">' + list.length + '/' + CS.MAX_IMAGES + ' · ' + CS.IMAGE_MAX_SIDE + 'px 리사이즈</span>';
+      '<span class="attach-count">사진 ' + photoCount + '/' + CS.MAX_IMAGES + (frames.length ? ' · 영상 프레임 ' + frames.length + '장' : '') + ' · 최대 ' + CS.MAX_TOTAL_IMAGES + '장 · ' + CS.IMAGE_MAX_SIDE + 'px</span>';
   }
 
   /* ────────────────────────────── 렌더: 메시지 ────────────────────────────── */
@@ -1326,7 +1364,8 @@
       } else if (m.imagesDropped) {
         imgs = '<div class="msg-images dropped">오래된 첨부 사진' + (m.imagesCount ? ' ' + m.imagesCount + '장' : '') + '은 저장 공간을 위해 생략됐어요</div>';
       }
-      return '<div class="msg user" data-mid="' + esc(m.mid || '') + '"><div class="user-wrap">' + imgs +
+      var vnote = m.videoNote ? '<div class="video-note">🎬 ' + esc(m.videoNote) + '</div>' : '';
+      return '<div class="msg user" data-mid="' + esc(m.mid || '') + '"><div class="user-wrap">' + vnote + imgs +
         (m.content ? '<div class="bubble">' + esc(m.content).replace(/\n/g, '<br>') + '</div>' : '') + '</div></div>';
     }
     if (m.role === 'assistant') {
@@ -1495,6 +1534,7 @@
     el.setConfirmWrite.checked = !!s.gh.confirmWrite;
     el.setAutoFix.checked = s.autoFix !== false;
     el.setGhApiBase.value = s.gh.apiBase || 'https://api.github.com';
+    if (el.setVeniceMediaBase) el.setVeniceMediaBase.value = s.veniceMediaBase || '';
     el.setSystemPrompt.value = s.systemPrompt || CS.DEFAULT_SYSTEM_PROMPT;
     el.costToday.textContent = fmtUsd(state.usage.todayUsd);
     el.costTotal.textContent = fmtUsd(state.usage.totalUsd);
@@ -1840,7 +1880,7 @@
     if (!$$('.overlay:not([hidden])').length) document.body.classList.remove('no-scroll');
   }
   function closeAllOverlays() {
-    ['settingsOverlay', 'githubOverlay', 'historyOverlay', 'fileOverlay', 'logOverlay', 'commitsOverlay', 'updateOverlay'].forEach(closeOverlay);
+    ['settingsOverlay', 'githubOverlay', 'historyOverlay', 'fileOverlay', 'logOverlay', 'commitsOverlay', 'mediaOverlay', 'updateOverlay'].forEach(closeOverlay);
   }
 
   function openSettings() {
@@ -2038,6 +2078,292 @@
     el.clearHint.textContent = '';
   }
 
+  /* ────────────────────────────── Venice 미디어 (이미지 · 영상) ────────────────────────────── */
+  function mediaCfg() {
+    return { key: state.settings.apiKeys.venice || '', base: state.settings.veniceMediaBase || '' };
+  }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  function recordMediaCost(usd, label) {
+    usd = Number(usd) || 0;
+    if (usd <= 0) return;
+    state.usage.todayUsd = Math.round((state.usage.todayUsd + usd) * 1000000) / 1000000;
+    state.usage.totalUsd = Math.round((state.usage.totalUsd + usd) * 1000000) / 1000000;
+    state.usage.calls = (state.usage.calls || 0) + 1;
+    var lim = Number(state.settings.dailyLimitUsd) || 0;
+    var msg = label + ' ' + fmtUsd(usd) + ' 사용 · 오늘 ' + fmtUsd(state.usage.todayUsd);
+    if (lim > 0 && state.usage.warnedDay !== state.usage.day && state.usage.todayUsd >= lim * 0.8) {
+      state.usage.warnedDay = state.usage.day;
+      toast('비용 한도의 80%를 넘었어요 · ' + msg);
+    }
+    saveUsage();
+    updateCostFoot();
+    if (el.costToday) { el.costToday.textContent = fmtUsd(state.usage.todayUsd); el.costTotal.textContent = fmtUsd(state.usage.totalUsd); }
+  }
+
+  function mediaLimitBlocked() {
+    var lim = Number(state.settings.dailyLimitUsd) || 0;
+    if (lim > 0 && state.usage.todayUsd >= lim) {
+      var msg = '오늘 비용 상한(' + fmtUsd(lim) + ')에 도달해서 실행을 막았어요. 설정에서 한도를 올리면 쓸 수 있어요.';
+      toast(msg);
+      return msg;
+    }
+    return '';
+  }
+
+  function openMedia() {
+    renderMedia();
+    openOverlay('mediaOverlay');
+  }
+
+  function renderImgSizing() {
+    var m = CS.veniceMedia.findImageModel(state.media.imgModel);
+    var aspects;
+    if (m.sizing === 'pixels') aspects = Object.keys(CS.veniceMedia.PIXEL_SIZES);
+    else aspects = (m.aspectRatios || []).slice();
+    if (aspects.indexOf(state.media.imgAspect) === -1) state.media.imgAspect = aspects[0] || '1:1';
+    el.imgAspect.innerHTML = aspects.map(function (a) { return '<option value="' + esc(a) + '">' + esc(a) + '</option>'; }).join('');
+    el.imgAspect.value = state.media.imgAspect;
+    var hasRes = m.sizing === 'aspect_res' && m.resolutions && m.resolutions.length;
+    el.imgResWrap.hidden = !hasRes;
+    if (hasRes) {
+      if (m.resolutions.indexOf(state.media.imgRes) === -1) state.media.imgRes = m.resolutions[0];
+      el.imgRes.innerHTML = m.resolutions.map(function (r) { return '<option value="' + esc(r) + '">' + esc(r) + '</option>'; }).join('');
+      el.imgRes.value = state.media.imgRes;
+    }
+  }
+
+  function renderVidControls() {
+    var m = CS.veniceMedia.findVideoModel(state.media.vidModel);
+    function fill(sel, list, cur, emptyLabel) {
+      var wrap = sel.closest('.col') || sel;
+      if (!list || !list.length) { sel.innerHTML = '<option value="">' + emptyLabel + '</option>'; sel.disabled = true; if (wrap !== sel) wrap.hidden = true; return ''; }
+      if (wrap !== sel) wrap.hidden = false;
+      sel.disabled = false;
+      if (list.indexOf(cur) === -1) cur = list[0];
+      sel.innerHTML = list.map(function (v) { return '<option value="' + esc(v) + '">' + esc(v) + '</option>'; }).join('');
+      sel.value = cur;
+      return cur;
+    }
+    state.media.vidDuration = fill(el.vidDuration, m.durations, state.media.vidDuration, '없음') || m.durations[0];
+    state.media.vidRes = fill(el.vidRes, m.resolutions, state.media.vidRes, '자동(원본 비율)');
+    state.media.vidAspect = fill(el.vidAspect, m.aspectRatios, state.media.vidAspect, '이미지 비율');
+    el.vidAudioRow.hidden = !m.audio;
+    if (m.audio) el.vidAudio.checked = state.media.vidAudio !== false;
+    el.vidImageWrap.hidden = m.kind !== 'image-to-video';
+    el.vidImagePreview.innerHTML = state.media.vidImage ? '<img src="' + esc(state.media.vidImage) + '" alt="시작 이미지">' : '';
+  }
+
+  function invalidateVidQuote() {
+    state.media.quote = null;
+    if (el.vidQuoteBox) { el.vidQuoteBox.hidden = true; el.vidQuoteBox.innerHTML = ''; }
+    if (el.btnVidQueue) { el.btnVidQueue.hidden = true; el.btnVidQueue.textContent = '생성 시작'; }
+    if (el.vidStatus && !state.media.polling && !state.media.vidBusy) el.vidStatus.textContent = '';
+  }
+
+  function renderMedia() {
+    var md = state.media;
+    el.mediaKeyWarn.hidden = !!(state.settings.apiKeys.venice || '').trim();
+    el.mediaTabImage.classList.toggle('on', md.tab === 'image');
+    el.mediaTabVideo.classList.toggle('on', md.tab === 'video');
+    el.mediaImagePanel.hidden = md.tab !== 'image';
+    el.mediaVideoPanel.hidden = md.tab !== 'video';
+    // 이미지 탭
+    el.imgModeChips.querySelectorAll('[data-imgmode]').forEach(function (b) { b.classList.toggle('on', b.getAttribute('data-imgmode') === md.imgMode); });
+    el.imgGenPanel.hidden = md.imgMode !== 'gen';
+    el.imgEditPanel.hidden = md.imgMode !== 'edit';
+    if (!el.imgModel.options.length) {
+      el.imgModel.innerHTML = CS.veniceMedia.IMAGE_MODELS.map(function (m) {
+        return '<option value="' + esc(m.id) + '">' + esc(m.name + ' · Private' + (m.uncensored ? ' · 무검열' : '') + (m.badge && m.badge !== '무검열' ? ' · ' + m.badge : '') + ' · ' + m.pricingNote) + '</option>';
+      }).join('');
+    }
+    el.imgModel.value = md.imgModel;
+    renderImgSizing();
+    if (document.activeElement !== el.imgPrompt) el.imgPrompt.value = md.imgPrompt || '';
+    if (document.activeElement !== el.imgNegative) el.imgNegative.value = md.imgNegative || '';
+    el.imgSafeOff.checked = state.media.imgSafeOff !== false;
+    el.editModel.innerHTML = CS.veniceMedia.EDIT_MODELS.map(function (m) {
+      return '<option value="' + esc(m.id) + '">' + esc(m.name + ' · Private' + (m.uncensored ? ' · 무검열' : '') + ' · ' + m.pricingNote) + '</option>';
+    }).join('');
+    el.editModel.value = md.editModel;
+    el.editPreview.innerHTML = md.editImage ? '<img src="' + esc(md.editImage) + '" alt="편집할 사진"><div class="hint">' + esc(md.editImageName || '사진 1장') + '</div>' : '<div class="hint">사진을 고르면 여기에 보여요</div>';
+    if (document.activeElement !== el.imgEditPrompt) el.imgEditPrompt.value = md.editPrompt || '';
+    el.btnImgGenerate.disabled = !!md.imgBusy;
+    el.btnImgEdit.disabled = !!md.editBusy;
+    el.btnImgGenerate.textContent = md.imgBusy ? '생성 중…' : '이미지 생성';
+    el.btnImgEdit.textContent = md.editBusy ? '편집 중…' : '편집하기';
+    // 영상 탭
+    if (!el.vidModel.options.length) {
+      var groups = [['text-to-video', '텍스트 → 영상'], ['image-to-video', '이미지 → 영상']];
+      el.vidModel.innerHTML = groups.map(function (g) {
+        return '<optgroup label="' + g[1] + '">' + CS.veniceMedia.VIDEO_MODELS.filter(function (m) { return m.kind === g[0]; }).map(function (m) {
+          return '<option value="' + esc(m.id) + '">' + esc(m.name + ' · Private' + (m.uncensored ? ' · 무검열' : '') + (m.badge ? ' · ' + m.badge : '') + ' · ' + m.priceLabel) + '</option>';
+        }).join('') + '</optgroup>';
+      }).join('');
+    }
+    el.vidModel.value = md.vidModel;
+    renderVidControls();
+    if (document.activeElement !== el.vidPrompt) el.vidPrompt.value = md.vidPrompt || '';
+    el.btnVidQuote.disabled = !!md.vidBusy || !!md.polling;
+    el.btnVidQueue.disabled = !!md.vidBusy || !!md.polling;
+      if (md.quote && !md.polling) {
+        var q = md.quote;
+        el.vidQuoteBox.hidden = false;
+        el.vidQuoteBox.innerHTML = '예상 비용 <b>' + esc(fmtUsd(q.quote)) + '</b><div>' + esc(q.model.name + ' · ' + (q.model.kind === 'image-to-video' ? '이미지→영상' : '텍스트→영상') + ' · Private' + (q.model.uncensored ? ' · 무검열' : '')) + '</div><div>' + esc([q.payload.duration, q.payload.resolution, q.payload.aspect_ratio, q.model.audio ? ('audio ' + (q.payload.audio ? 'ON' : 'OFF')) : ''].filter(Boolean).join(' · ')) + '</div><div class="hint">견적은 무료이고 지금 시점 기준이에요. “이 가격으로 생성”을 누르면 차감돼요.</div>';
+        el.btnVidQueue.hidden = false;
+        el.btnVidQueue.textContent = '이 가격으로 생성 (' + fmtUsd(q.quote) + ')';
+      } else {
+        el.btnVidQueue.hidden = true;
+      }
+  }
+
+  async function doImageGenerate() {
+    var md = state.media;
+    if (md.imgBusy) return;
+    var args = { model: md.imgModel, prompt: md.imgPrompt, negative: md.imgNegative, aspect: md.imgAspect, resolution: md.imgRes, safeModeOff: md.imgSafeOff !== false };
+    if (!String(args.prompt || '').trim()) { toast('프롬프트를 입력해 주세요'); el.imgPrompt.focus(); return; }
+    if (!(state.settings.apiKeys.venice || '').trim()) { toast('Venice API 키를 설정에 넣어 주세요'); return; }
+    var blocked = mediaLimitBlocked();
+    if (blocked) { el.imgGenStatus.textContent = blocked; return; }
+    md.imgBusy = true; renderMedia(); el.imgGenStatus.textContent = '생성 중…'; el.imgResult.innerHTML = '';
+    try {
+      var res = await CS.veniceMedia.generateImage(mediaCfg(), args);
+      var ts = Date.now().toString(36);
+      var ext = (res.images[0].indexOf('image/png') > 0) ? 'png' : (res.images[0].indexOf('image/jpeg') > 0 ? 'jpg' : 'webp');
+      var html = res.images.map(function (u, i) {
+        return '<div class="media-item"><img src="' + esc(u) + '" alt="생성 이미지 ' + (i + 1) + '"><div class="media-actions">' +
+          '<a class="btn-ghost sm" href="' + esc(u) + '" download="venice-' + esc(res.model.id) + '-' + ts + '-' + i + '.' + ext + '">⬇ 저장</a>' +
+          '<button class="btn-ghost sm" type="button" data-action="img-to-edit" data-idx="' + i + '">편집으로 보내기</button></div></div>';
+      }).join('');
+      md.imgResults = res.images;
+      el.imgResult.innerHTML = html;
+      var ms = res.timing && res.timing.total ? ' · ' + (res.timing.total / 1000).toFixed(1) + 's' : '';
+      el.imgGenStatus.textContent = '완료 · ' + res.model.name + ' (' + res.model.id + ') · ' + fmtUsd(res.priceUsd) + ms + (res.contentPolicyDropped ? ' · 정책 거부로 ' + res.contentPolicyDropped + '장 생략' : '');
+      recordMediaCost(res.priceUsd, '이미지 생성');
+    } catch (e) {
+      el.imgGenStatus.textContent = '실패: ' + (e.message || e);
+    }
+    md.imgBusy = false; renderMedia();
+  }
+
+  async function doImageEdit() {
+    var md = state.media;
+    if (md.editBusy) return;
+    if (!md.editImage) { toast('편집할 사진 1장을 골라 주세요'); return; }
+    if (!String(md.editPrompt || '').trim()) { toast('수정 지시문을 입력해 주세요'); el.imgEditPrompt.focus(); return; }
+    if (!(state.settings.apiKeys.venice || '').trim()) { toast('Venice API 키를 설정에 넣어 주세요'); return; }
+    var blockedE = mediaLimitBlocked();
+    if (blockedE) { el.imgEditStatus.textContent = blockedE; return; }
+    md.editBusy = true; renderMedia(); el.imgEditStatus.textContent = '편집 중…'; el.imgEditResult.innerHTML = '';
+    try {
+      var res = await CS.veniceMedia.editImage(mediaCfg(), { model: md.editModel, prompt: md.editPrompt, imageDataUrl: md.editImage, safeModeOff: md.imgEditSafeOff !== false });
+      var ts = Date.now().toString(36);
+      var ext = (res.mime || '').indexOf('jpeg') !== -1 ? 'jpg' : ((res.mime || '').indexOf('webp') !== -1 ? 'webp' : 'png');
+      el.imgEditResult.innerHTML = res.images.map(function (u, i) {
+        return '<div class="media-item"><img src="' + esc(u) + '" alt="편집 결과 ' + (i + 1) + '"><div class="media-actions">' +
+          '<a class="btn-ghost sm" href="' + esc(u) + '" download="venice-edit-' + esc(res.model.id) + '-' + ts + '-' + i + '.' + ext + '">⬇ 저장</a></div></div>';
+      }).join('');
+      el.imgEditStatus.textContent = '완료 · ' + res.model.name + ' (' + res.model.id + ') · ' + fmtUsd(res.priceUsd);
+      recordMediaCost(res.priceUsd, '이미지 편집');
+    } catch (e) {
+      el.imgEditStatus.textContent = '실패: ' + (e.message || e);
+    }
+    md.editBusy = false; renderMedia();
+  }
+
+  function vidArgs() {
+    var md = state.media;
+    var m = CS.veniceMedia.findVideoModel(md.vidModel);
+    return { model: md.vidModel, prompt: md.vidPrompt, duration: md.vidDuration, resolution: md.vidRes || undefined, aspect: md.vidAspect || undefined, audio: md.vidAudio !== false, imageDataUrl: md.vidImage || undefined, kind: m.kind };
+  }
+
+  async function doVideoQuote() {
+    var md = state.media;
+    if (md.vidBusy || md.polling) return;
+    var args = vidArgs();
+    var m = CS.veniceMedia.findVideoModel(args.model);
+    if (!String(args.prompt || '').trim()) { toast('프롬프트를 입력해 주세요'); el.vidPrompt.focus(); return; }
+    if (m.kind === 'image-to-video' && !args.imageDataUrl) { toast('이미지→영상 모델은 시작 이미지 1장이 필요해요'); return; }
+    el.btnVidQuote.disabled = true; el.vidStatus.textContent = '견적 받는 중…';
+    try {
+      var q = await CS.veniceMedia.quoteVideo(mediaCfg(), args);
+      md.quote = q;
+      el.vidStatus.textContent = '견적 완료 · 아직 차감되지 않았어요';
+    } catch (e) {
+      md.quote = null; el.vidStatus.textContent = '견적 실패: ' + (e.message || e);
+    }
+    renderMedia();
+  }
+
+  async function doVideoQueue() {
+    var md = state.media;
+    if (!md.quote || md.vidBusy || md.polling) return;
+    if (!(state.settings.apiKeys.venice || '').trim()) { toast('Venice API 키를 설정에 넣어 주세요'); return; }
+    var blockedV = mediaLimitBlocked();
+    if (blockedV) { el.vidStatus.textContent = blockedV; return; }
+    var args = vidArgs();
+    var quote = md.quote.quote;
+    md.vidBusy = true; md.abortPoll = false; renderMedia();
+    el.vidStatus.textContent = '큐에 넣는 중…';
+    try {
+      var job = await CS.veniceMedia.queueVideo(mediaCfg(), args);
+      md.queued = job;
+      md.polling = true; md.vidBusy = false; renderMedia();
+      el.btnVidStop.hidden = false;
+      el.vidStatus.textContent = '생성 중… (' + job.model.name + ' · ' + fmtUsd(quote) + ' 차감)';
+      el.vidResult.innerHTML = '';
+      recordMediaCost(quote, '영상 생성');
+      pollVideoJob(job, quote);
+    } catch (e) {
+      md.vidBusy = false; renderMedia();
+      el.vidStatus.textContent = '큐 실패: ' + (e.message || e);
+    }
+  }
+
+  async function pollVideoJob(job, quote) {
+    var md = state.media;
+    var started = Date.now();
+    try {
+      while (true) {
+        if (md.abortPoll) { el.vidStatus.textContent = '폴링 중단됨 · 결과는 다시 받을 수 없어요 (브라우저를 열어 둔 동안만)'; break; }
+        var r = await CS.veniceMedia.retrieveVideo(mediaCfg(), job.queueId);
+        if (r.done) {
+          if (r.blob) {
+            var url = URL.createObjectURL(r.blob);
+            var ext = (r.mime || '').indexOf('webm') !== -1 ? 'webm' : ((r.mime || '').indexOf('quicktime') !== -1 ? 'mov' : 'mp4');
+            md.videoResult = { url: url, filename: 'venice-' + job.model.id + '-' + Date.now().toString(36) + '.' + ext, mime: r.mime };
+            el.vidResult.innerHTML = '<div class="media-item video-item"><video controls playsinline src="' + esc(url) + '"></video><div class="media-actions"><button class="btn-primary sm" type="button" data-action="save-video">⬇ ' + ext.toUpperCase() + ' 저장</button></div></div>';
+            el.vidStatus.textContent = '완료 · ' + job.model.name + ' · ' + fmtUsd(quote) + ' · ' + Math.round((Date.now() - started) / 1000) + 's';
+          } else if (r.url) {
+            md.videoResult = { url: r.url, filename: 'venice-' + job.model.id + '.mp4', mime: r.mime };
+            el.vidResult.innerHTML = '<div class="media-item video-item"><video controls playsinline src="' + esc(r.url) + '"></video><div class="media-actions"><button class="btn-primary sm" type="button" data-action="save-video">⬇ MP4 저장</button></div></div>';
+            el.vidStatus.textContent = '완료 · ' + job.model.name + ' · ' + fmtUsd(quote);
+          } else {
+            el.vidStatus.textContent = '완료됐지만 영상 주소를 받지 못했어요'; 
+          }
+          break;
+        }
+        var parts = ['생성 중… (' + (r.status || 'PROCESSING') + ')', Math.round((Date.now() - started) / 1000) + 's'];
+        if (r.avgMs) parts.push('평균 ' + Math.round(r.avgMs / 1000) + 's');
+        el.vidStatus.textContent = parts.join(' · ');
+        await sleep(2000);
+      }
+    } catch (e) {
+      el.vidStatus.textContent = '영상 실패: ' + (e.message || e);
+    }
+    md.polling = false;
+    el.btnVidStop.hidden = true;
+    renderMedia();
+  }
+
+  function saveVideoResult() {
+    var vr = state.media.videoResult;
+    if (!vr || !vr.url) { toast('저장할 영상이 없어요'); return; }
+    var a = document.createElement('a');
+    a.href = vr.url; a.download = vr.filename || 'venice-video.mp4';
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  }
+
   function bindEvents() {
     // 상단바
     el.btnHistory.addEventListener('click', openHistory);
@@ -2084,10 +2410,23 @@
       }
       var cf = t.closest && t.closest('[data-action="confirm-restore"]');
       if (cf) { runRestoreCommit(cf.getAttribute('data-sha'), cf.getAttribute('data-msg') || ''); return; }
+      var sv = t.closest && t.closest('[data-action="save-video"]');
+      if (sv) { saveVideoResult(); return; }
+      var ie = t.closest && t.closest('[data-action="img-to-edit"]');
+      if (ie) {
+        var idx = parseInt(ie.getAttribute('data-idx'), 10) || 0;
+        if (state.media.imgResults && state.media.imgResults[idx]) {
+          state.media.editImage = state.media.imgResults[idx];
+          state.media.editImageName = '방금 생성한 이미지';
+          state.media.imgMode = 'edit';
+          renderMedia();
+        }
+        return;
+      }
       var closer = t.closest && t.closest('[data-close]');
       if (closer) {
         var key = closer.getAttribute('data-close');
-        var map = { settings: 'settingsOverlay', github: 'githubOverlay', history: 'historyOverlay', file: 'fileOverlay', log: 'logOverlay', commits: 'commitsOverlay', update: 'updateOverlay' };
+        var map = { settings: 'settingsOverlay', github: 'githubOverlay', history: 'historyOverlay', file: 'fileOverlay', log: 'logOverlay', commits: 'commitsOverlay', media: 'mediaOverlay', update: 'updateOverlay' };
         if (map[key]) closeOverlay(map[key]);
       }
     });
@@ -2140,10 +2479,11 @@
       else sendMessage(el.input.value);
     });
     el.btnAttach.addEventListener('click', function () {
-      if (state.attachments.length >= CS.MAX_IMAGES) { toast('사진은 최대 ' + CS.MAX_IMAGES + '장까지 붙일 수 있어요'); return; }
+      if (state.attachments.length >= CS.MAX_TOTAL_IMAGES) { toast('이미지는 최대 ' + CS.MAX_TOTAL_IMAGES + '장까지 붙일 수 있어요'); return; }
       el.imageInput.value = '';
       el.imageInput.click();
     });
+    el.btnMedia.addEventListener('click', openMedia);
     el.imageInput.addEventListener('change', function () {
       addAttachmentFiles(el.imageInput.files);
     });
@@ -2335,6 +2675,68 @@
       if (del) { deleteSession(del.getAttribute('data-del')); return; }
       var sw = ev.target.closest('[data-switch]');
       if (sw) switchSession(sw.getAttribute('data-switch'));
+    });
+
+    // ── Venice 미디어 시트
+    el.mediaOverlay.addEventListener('click', function (ev) {
+      var tb = ev.target.closest('[data-mtab]');
+      if (tb) { state.media.tab = tb.getAttribute('data-mtab'); renderMedia(); return; }
+      var im = ev.target.closest('[data-imgmode]');
+      if (im) { state.media.imgMode = im.getAttribute('data-imgmode'); renderMedia(); return; }
+    });
+    el.imgModel.addEventListener('change', function () {
+      state.media.imgModel = el.imgModel.value;
+      renderImgSizing();
+    });
+    el.imgAspect.addEventListener('change', function () { state.media.imgAspect = el.imgAspect.value; });
+    el.imgRes.addEventListener('change', function () { state.media.imgRes = el.imgRes.value; });
+    el.imgPrompt.addEventListener('input', function () { state.media.imgPrompt = el.imgPrompt.value; });
+    el.imgNegative.addEventListener('input', function () { state.media.imgNegative = el.imgNegative.value; });
+    el.imgSafeOff.addEventListener('change', function () { state.media.imgSafeOff = !!el.imgSafeOff.checked; });
+    el.imgEditSafeOff.addEventListener('change', function () { state.media.imgEditSafeOff = !!el.imgEditSafeOff.checked; });
+    el.btnImgGenerate.addEventListener('click', doImageGenerate);
+    el.editModel.addEventListener('change', function () { state.media.editModel = el.editModel.value; });
+    el.imgEditPrompt.addEventListener('input', function () { state.media.editPrompt = el.imgEditPrompt.value; });
+    el.btnImgEdit.addEventListener('click', doImageEdit);
+    el.imgEditInput.addEventListener('change', async function () {
+      var f = el.imgEditInput.files && el.imgEditInput.files[0];
+      if (!f) return;
+      try {
+        var r = await fileToResizedDataUrl(f);
+        state.media.editImage = r.dataUrl;
+        state.media.editImageName = f.name || '사진 1장';
+        el.imgEditInput.value = '';
+        renderMedia();
+      } catch (e) { toast('사진을 읽지 못했어요'); }
+    });
+    el.vidModel.addEventListener('change', function () {
+      state.media.vidModel = el.vidModel.value;
+      invalidateVidQuote();
+      renderMedia();
+    });
+    el.vidDuration.addEventListener('change', function () { state.media.vidDuration = el.vidDuration.value; invalidateVidQuote(); });
+    el.vidRes.addEventListener('change', function () { state.media.vidRes = el.vidRes.value; invalidateVidQuote(); });
+    el.vidAspect.addEventListener('change', function () { state.media.vidAspect = el.vidAspect.value; invalidateVidQuote(); });
+    el.vidAudio.addEventListener('change', function () { state.media.vidAudio = !!el.vidAudio.checked; invalidateVidQuote(); });
+    el.vidPrompt.addEventListener('input', function () { state.media.vidPrompt = el.vidPrompt.value; });
+    el.vidImageInput.addEventListener('change', async function () {
+      var f = el.vidImageInput.files && el.vidImageInput.files[0];
+      if (!f) return;
+      try {
+        var r = await fileToResizedDataUrl(f);
+        state.media.vidImage = r.dataUrl;
+        el.vidImageInput.value = '';
+        invalidateVidQuote();
+        renderVidControls();
+      } catch (e) { toast('사진을 읽지 못했어요'); }
+    });
+    el.btnVidQuote.addEventListener('click', doVideoQuote);
+    el.btnVidQueue.addEventListener('click', doVideoQueue);
+    el.btnVidStop.addEventListener('click', function () { state.media.abortPoll = true; });
+    el.setVeniceMediaBase.addEventListener('change', function () {
+      state.settings.veniceMediaBase = el.setVeniceMediaBase.value.trim().replace(/\/+$/, '');
+      el.setVeniceMediaBase.value = state.settings.veniceMediaBase;
+      saveSettings(); flashSaved();
     });
 
     // 키보드: Esc로 가장 위 오버레이 닫기

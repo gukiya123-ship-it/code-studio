@@ -23,6 +23,26 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCK = threading.Lock()
 LLM_LOG = []
 GH_LOG = []
+MEDIA_LOG = []  # v1.2.0: Venice 이미지/영상 목 호출 기록
+VIDEO_QUEUE = {}
+VIDEO_BYTES = b'\x1aE\xdf\xa3\x9f\x42\x86\x81\x01' + b'\x00' * 64  # e2e가 실제 webm 바이트로 교체한다
+VIDEO_RATES = {
+    'longcat-distilled-text-to-video': 0.018, 'longcat-distilled-image-to-video': 0.018,
+    'minimax-h3-max-turbo-text-to-video': 0.03, 'minimax-h3-max-turbo-image-to-video': 0.03,
+    'longcat-text-to-video': 0.05, 'longcat-image-to-video': 0.05,
+    'minimax-h3-max-text-to-video': 0.06, 'minimax-h3-max-image-to-video': 0.06,
+    'grok-imagine-1-5-lite-text-to-video': 0.02, 'grok-imagine-1-5-lite-image-to-video': 0.04,
+    'grok-imagine-1-5-text-to-video-private': 0.09, 'grok-imagine-1-5-image-to-video-private': 0.10,
+    'ovi-image-to-video': 0.044, 'flux-3-max-text-to-video': 0.256, 'flux-3-max-image-to-video': 0.256,
+}
+
+
+def make_test_png(color=(200, 60, 60), size=(64, 64)):
+    from PIL import Image as _Im
+    import io as _io
+    buf = _io.BytesIO()
+    _Im.new('RGB', size, color).save(buf, format='PNG')
+    return buf.getvalue()
 
 
 def cors_headers(h):
@@ -80,7 +100,7 @@ class StaticHandler(BaseHandler):
         path = urlparse(self.path).path
         if path == '/_log':
             with LOCK:
-                self._json(200, {'llm': LLM_LOG, 'gh': GH_LOG})
+                self._json(200, {'llm': LLM_LOG, 'gh': GH_LOG, 'media': MEDIA_LOG})
             return
         if path == '/' or path == '':
             path = '/index.html'
@@ -101,6 +121,8 @@ class StaticHandler(BaseHandler):
             with LOCK:
                 LLM_LOG.clear()
                 GH_LOG.clear()
+                MEDIA_LOG.clear()
+                VIDEO_QUEUE.clear()
             self._json(200, {'ok': True})
             return
         self._json(404, {'message': 'not found'})
@@ -112,8 +134,85 @@ def sse_event(obj):
 
 
 class LlmHandler(BaseHandler):
+    def _handle_media(self, path):
+        raw = self._body()
+        sub = path[len('/venice-media'):]
+        auth = self.headers.get('Authorization', '')
+        try:
+            body = json.loads(raw.decode('utf-8')) if raw else {}
+        except Exception:
+            self._json(400, {'error': 'bad json'})
+            return
+        entry = {'path': sub, 'auth': auth}
+        if sub == '/image/generate':
+            entry.update({k: body.get(k) for k in ('model', 'prompt', 'negative_prompt', 'width', 'height', 'aspect_ratio', 'resolution', 'safe_mode')})
+            with LOCK:
+                MEDIA_LOG.append(entry)
+            if not auth.startswith('Bearer '):
+                self._json(401, {'error': 'unauthorized'})
+                return
+            b64 = base64.b64encode(make_test_png((180, 40, 60))).decode('ascii')
+            self._json(200, {'id': 'gen-mock-1', 'images': [b64, b64], 'timing': {'inferenceDuration': 900, 'inferencePreprocessingTime': 10, 'inferenceQueueTime': 5, 'total': 915}})
+            return
+        if sub == '/image/edit':
+            img = str(body.get('image') or '')
+            entry.update({'model': body.get('model'), 'prompt': body.get('prompt'), 'safe_mode': body.get('safe_mode'), 'aspect_ratio': body.get('aspect_ratio'), 'image_prefix': img[:30], 'image_len': len(img)})
+            with LOCK:
+                MEDIA_LOG.append(entry)
+            if not auth.startswith('Bearer '):
+                self._json(401, {'error': 'unauthorized'})
+                return
+            if not img.startswith('data:image/'):
+                self._json(400, {'error': 'image required'})
+                return
+            self._send(200, make_test_png((40, 140, 200)), 'image/png')
+            return
+        if sub == '/video/quote':
+            entry.update({k: body.get(k) for k in ('model', 'duration', 'resolution', 'aspect_ratio', 'audio')})
+            with LOCK:
+                MEDIA_LOG.append(entry)
+            model = str(body.get('model') or '')
+            res = str(body.get('resolution') or '').lower()
+            dstr = str(body.get('duration') or '5s').rstrip('s')
+            dur = int(dstr) if dstr.isdigit() else 5
+            rate = VIDEO_RATES.get(model, 0.05)
+            if model.startswith('minimax-h3-max'):
+                rate *= {'480p': 1.0, '768p': 1.5, '1080p': 2.0}.get(res, 1.0)
+            elif model.startswith('flux-3-max'):
+                rate *= {'720p': 1.0, '1080p': 1.8}.get(res, 1.0)
+            self._json(200, {'quote': round(rate * dur, 4)})
+            return
+        if sub == '/video/queue':
+            entry.update({k: body.get(k) for k in ('model', 'prompt', 'duration', 'resolution', 'aspect_ratio', 'audio')})
+            entry['has_image_url'] = str(body.get('image_url') or '').startswith('data:image/')
+            with LOCK:
+                MEDIA_LOG.append(entry)
+            if not auth.startswith('Bearer '):
+                self._json(401, {'error': 'unauthorized'})
+                return
+            with LOCK:
+                VIDEO_QUEUE.clear()
+                VIDEO_QUEUE.update({'polls': 0, 'model': body.get('model'), 'queue_id': 'q-mock-0001'})
+            self._json(200, {'queue_id': 'q-mock-0001', 'model': body.get('model'), 'download_url': 'http://127.0.0.1:%d/venice-media/file/q-mock-0001.mp4' % self.server.server_port})
+            return
+        if sub == '/video/retrieve':
+            entry.update({'queue_id': body.get('queue_id'), 'delete': body.get('delete_media_on_completion')})
+            with LOCK:
+                MEDIA_LOG.append(entry)
+                VIDEO_QUEUE['polls'] = VIDEO_QUEUE.get('polls', 0) + 1
+                polls = VIDEO_QUEUE['polls']
+            if polls < 2:
+                self._json(200, {'status': 'PROCESSING', 'average_execution_time': 6000, 'execution_duration': 2500})
+            else:
+                self._send(200, VIDEO_BYTES, 'video/webm')
+            return
+        self._json(404, {'error': 'unknown media path ' + sub})
+
     def do_POST(self):
         path = urlparse(self.path).path
+        if path.startswith('/venice-media/'):
+            self._handle_media(path)
+            return
         if not path.endswith('/chat/completions'):
             self._json(404, {'error': {'message': 'unknown path ' + path}})
             return
