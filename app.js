@@ -2197,7 +2197,8 @@
       var groups = [['text-to-video', '텍스트 → 영상'], ['image-to-video', '이미지 → 영상']];
       el.vidModel.innerHTML = groups.map(function (g) {
         return '<optgroup label="' + g[1] + '">' + CS.veniceMedia.VIDEO_MODELS.filter(function (m) { return m.kind === g[0]; }).map(function (m) {
-          return '<option value="' + esc(m.id) + '">' + esc(m.name + ' · Private' + (m.uncensored ? ' · 무검열' : '') + (m.badge ? ' · ' + m.badge : '') + ' · ' + m.priceLabel) + '</option>';
+          var badge = String(m.badge || '').split(' · ').filter(function (b) { return b && !(m.uncensored && b === '무검열'); }).join(' · ');
+          return '<option value="' + esc(m.id) + '">' + esc(m.name + ' · Private' + (m.uncensored ? ' · 무검열' : '') + (badge ? ' · ' + badge : '') + ' · ' + m.priceLabel) + '</option>';
         }).join('') + '</optgroup>';
       }).join('');
     }
