@@ -1,9 +1,9 @@
-/* Code Studio — 프리셋 · 상수 (v1.3.1)
+/* Code Studio — 프리셋 · 상수 (v1.3.2)
  * 모든 API 키·GitHub 토큰은 브라우저 localStorage에만 저장한다. 이 파일에는 어떤 비밀값도 없다. */
 (function (global) {
   'use strict';
 
-  var APP_VERSION = '1.3.1';
+  var APP_VERSION = '1.3.2';
   var APP_NAME = 'Code Studio';
 
   var STORAGE_KEYS = {
@@ -11,7 +11,8 @@
     sessions: 'codeStudio.sessions.v1',
     updatedTo: 'codeStudio.updatedTo.v1',
     usage: 'codeStudio.usage.v1',
-    projects: 'codeStudio.projects.v1'
+    projects: 'codeStudio.projects.v1',
+    draft: 'cs.draft.v1' // v1.3.2: 작성 중 입력 임시저장
   };
 
   /* Venice 'Auto' 전환: 일반/간단한 수정·읽기는 fast, 실패 재시도·복잡한 작업은 strong으로 승격 */
@@ -77,6 +78,100 @@
     }
   };
 
+
+  /* v1.3.2: 추론 강도(reasoning_effort) — 2026-12-27 실측 기준 모델별 지원값
+     Venice: deepseek/kimi = none·low·high·max, glm/abliteration = low·high·max (none 미지원), Auto = 두 모델 공통값
+     UnoRouter/APIMaster: low·medium·high·xhigh (none·max·light 미전송 — light는 400)
+     Custom: default(미전송)·none·low·medium·high·xhigh·max 전체 */
+  var EFFORT_OPTIONS = [
+    { value: 'default', label: '기본값', tag: '미전송' },
+    { value: 'none', label: '없음', tag: 'none' },
+    { value: 'low', label: '낮음', tag: 'low' },
+    { value: 'medium', label: '중간', tag: 'medium' },
+    { value: 'high', label: '높음', tag: 'high' },
+    { value: 'xhigh', label: '최대', tag: 'xhigh' },
+    { value: 'max', label: '최대', tag: 'max' }
+  ];
+  var EFFORT_RANK = { none: 0, low: 1, medium: 2, high: 3, xhigh: 4, max: 4 };
+  var EFFORT_SUPPORT = {
+    venice: {
+      'deepseek-v4-1-flash-1214-unrestricted': ['none', 'low', 'high', 'max'],
+      'obliteratus-kimi-k3-1-pro': ['none', 'low', 'high', 'max'],
+      'glm-5-3-flash-uncensored': ['low', 'high', 'max'],
+      'abliteration-abliterated-model-large-v2': ['low', 'high', 'max'],
+      'auto': ['none', 'low', 'high', 'max'],
+      _default: ['low', 'high', 'max']
+    },
+    unorouter: { _default: ['low', 'medium', 'high', 'xhigh'] },
+    apimaster: { _default: ['low', 'medium', 'high', 'xhigh'] },
+    custom: { _default: ['none', 'low', 'medium', 'high', 'xhigh', 'max'] }
+  };
+
+  function effortSupport(preset, model) {
+    var table = EFFORT_SUPPORT[preset] || EFFORT_SUPPORT.custom;
+    if (preset === 'venice') {
+      var m = String(model || '').trim();
+      if (m === 'auto') return table['auto'].slice();
+      if (table[m]) return table[m].slice();
+      return table._default.slice();
+    }
+    return table._default.slice();
+  }
+
+  function effortOption(v) {
+    for (var i = 0; i < EFFORT_OPTIONS.length; i++) if (EFFORT_OPTIONS[i].value === v) return EFFORT_OPTIONS[i];
+    return null;
+  }
+
+  function effortLabel(v) {
+    var o = effortOption(v);
+    return o ? o.label : String(v || '');
+  }
+
+  function defaultEffortFor(preset) {
+    return preset === 'custom' ? 'default' : 'high';
+  }
+
+  /* 저장값을 현재 프리셋·모델이 지원하는 값으로 안전 매핑한다.
+     - 'default'는 항상 허용(파라미터 미전송)
+     - 지원하지 않으면 가장 가까운 허용값(동률이면 더 낮은 강도, none→low 등)으로
+     - 'light' 같은 미지원·미지 값은 low로 안전 매핑 (light는 400 에러) */
+  function resolveEffort(preset, model, requested) {
+    var req = String(requested == null ? '' : requested).trim();
+    if (!req || req === 'default') return { setting: 'default', api: null };
+    var sup = effortSupport(preset, model);
+    if (sup.indexOf(req) !== -1) return { setting: req, api: req };
+    var rank = Object.prototype.hasOwnProperty.call(EFFORT_RANK, req) ? EFFORT_RANK[req] : -1;
+    if (rank < 0) {
+      var fb = sup.indexOf('low') !== -1 ? 'low' : sup[0];
+      return { setting: fb, api: fb };
+    }
+    var best = sup[0], bestD = 1e9;
+    for (var i = 0; i < sup.length; i++) {
+      var d = Math.abs(EFFORT_RANK[sup[i]] - rank);
+      if (d < bestD) { bestD = d; best = sup[i]; }
+    }
+    return { setting: best, api: best };
+  }
+
+  /* v1.3.2: temperature — 'default'이면 미전송, 숫자면 0~2 범위로 자른다 */
+  var TEMP_MIN = 0;
+  var TEMP_MAX = 1.5;
+  var TEMP_PRESETS = [
+    { value: 'default', label: '기본' },
+    { value: 0.2, label: '코딩 0.2' },
+    { value: 0.7, label: '균형 0.7' },
+    { value: 1.0, label: '창작 1.0' }
+  ];
+  function clampTemperature(v) {
+    var n = Number(v);
+    if (!isFinite(n)) return 'default';
+    if (n < 0) n = 0;
+    if (n > 2) n = 2;
+    return Math.round(n * 100) / 100;
+  }
+  function isTempSet(v) { return typeof v === 'number' && isFinite(v); }
+
   /* v1.3.1: 도구 호출 라운드 한도 — 0 = 무제한(기본). 설정에서 유한 값(8/15/25/50)도 고를 수 있다. */
   var ROUND_OPTIONS = [
     { value: 0, label: '무제한' },
@@ -91,7 +186,7 @@
   var DEFAULT_SYSTEM_PROMPT = [
     '너는 사용자의 GitHub 저장소를 직접 읽고 고치는 코딩 에이전트야. 한국어로 짧고 분명하게 답해.',
     '',
-    '말하기 규칙 (v1.3.1):',
+    '말하기 규칙 (v1.3.2):',
     '- 도구를 호출하기 전에 지금 무엇을 확인·수정하는 중인지 짧은 한국어 1줄로 먼저 말해. (예: "README.md를 확인할게요.")',
     '- 도구 호출을 연속으로 이어 가더라도 중간중간 1줄씩만 말하고, 모든 도구 작업이 끝나면 반드시 최종 한국어 답변으로 ① 무엇을 바꿨는지 ② 테스트·빌드 결과 ③ 사용자가 확인하거나 할 일을 쉽게 요약해. 도구 카드만 남기고 말 없이 끝내지 마.',
     '- 한 턴에서 이미 읽은 파일·검색 결과를 다시 읽지 마. 충분히 파악했으면 더 탐색하지 말고 바로 수정(patch_file/gh_write_file)하거나 지금까지 파악한 내용으로 사용자에게 한국어 답변을 해.',
@@ -126,4 +221,16 @@
   global.CS.FRAME_MAX_SIDE = FRAME_MAX_SIDE;
   global.CS.PRICING = PRICING;
   global.CS.DEFAULT_SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT;
+  global.CS.EFFORT_OPTIONS = EFFORT_OPTIONS;
+  global.CS.EFFORT_SUPPORT = EFFORT_SUPPORT;
+  global.CS.EFFORT_RANK = EFFORT_RANK;
+  global.CS.effortSupport = effortSupport;
+  global.CS.effortLabel = effortLabel;
+  global.CS.defaultEffortFor = defaultEffortFor;
+  global.CS.resolveEffort = resolveEffort;
+  global.CS.TEMP_MIN = TEMP_MIN;
+  global.CS.TEMP_MAX = TEMP_MAX;
+  global.CS.TEMP_PRESETS = TEMP_PRESETS;
+  global.CS.clampTemperature = clampTemperature;
+  global.CS.isTempSet = isTempSet;
 })(window);

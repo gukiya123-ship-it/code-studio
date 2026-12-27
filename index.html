@@ -14,19 +14,24 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="apple-touch-icon" href="./icon-180.png">
 <link rel="icon" href="./icon-192.png">
-<link rel="stylesheet" href="./styles.css?v=1.3.1">
+<link rel="stylesheet" href="./styles.css?v=1.3.2">
 </head>
 <body>
 <div class="app" id="app">
+
+  <div class="offline-banner" id="offlineBanner" role="status" aria-live="polite" hidden>오프라인 상태예요. 연결되면 다시 보낼 수 있어요.</div>
 
   <header class="topbar">
     <button class="icon-btn" id="btnHistory" type="button" title="대화 목록" aria-label="대화 목록">
       <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
     </button>
     <button class="model-btn" id="btnModel" type="button" title="모델 · API 설정" aria-label="모델과 API 설정">
-      <span class="model-btn-preset" id="presetLabel">Venice</span>
-      <span class="model-btn-name" id="modelLabel">deepseek-v4-1-flash-1214-unrestricted</span>
-      <svg class="chev" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
+      <span class="model-btn-main">
+        <span class="model-btn-preset" id="presetLabel">Venice</span>
+        <span class="model-btn-name" id="modelLabel">deepseek-v4-1-flash-1214-unrestricted</span>
+        <svg class="chev" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
+      </span>
+      <span class="model-btn-effort" id="effortLabel">추론 · 높음</span>
     </button>
     <button class="icon-btn" id="btnGithub" type="button" title="GitHub 저장소" aria-label="GitHub 저장소">
       <svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2.2"/><circle cx="6" cy="19" r="2.2"/><circle cx="18" cy="8" r="2.2"/><path d="M6 7.2v9.6M18 10.2c0 4.3-6 3.6-11.7 5.6"/></svg>
@@ -78,7 +83,7 @@
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
       </button>
     </div>
-    <div class="composer-foot" id="composerFoot">키는 이 브라우저에만 저장돼요 · v1.3.1</div>
+    <div class="composer-foot" id="composerFoot">키는 이 브라우저에만 저장돼요 · v1.3.2</div>
   </footer>
 </div>
 
@@ -121,6 +126,22 @@
         <label class="field-label" for="setModel">모델 ID</label>
         <input class="field" id="setModel" type="text" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="모델 ID">
       </div>
+      <div class="sec" id="effortSec">
+        <div class="sec-title row between"><span>추론 강도 (reasoning_effort)</span><b class="sec-val" id="effortNow">높음 · high</b></div>
+        <div class="chips" id="effortChips"></div>
+        <div class="hint" id="effortHint">모델이 지원하는 값만 표시해요. <b>기본값</b>은 파라미터를 보내지 않고, 모델을 바꿔 지원하지 않는 값이 되면 가장 가까운 허용값으로 자동 조정돼요.</div>
+      </div>
+      <div class="sec" id="tempSec">
+        <div class="sec-title row between"><span>temperature</span><b class="sec-val" id="tempValue">기본값 (미전송)</b></div>
+        <input class="temp-slider" id="setTemperature" type="range" min="0" max="1.5" step="0.1" value="0.7" aria-label="temperature">
+        <div class="chips" id="tempChips">
+          <button type="button" class="chip" data-temp="default">기본</button>
+          <button type="button" class="chip" data-temp="0.2">코딩 0.2</button>
+          <button type="button" class="chip" data-temp="0.7">균형 0.7</button>
+          <button type="button" class="chip" data-temp="1.0">창작 1.0</button>
+        </div>
+        <div class="hint">기본이면 temperature를 보내지 않아요. 슬라이더·칩으로 0.0 ~ 1.5 사이 값을 고르면 그 숫자를 그대로 전송해요.</div>
+      </div>
       <div class="sec" id="roundsSec">
         <div class="sec-title">도구 호출 라운드 한도</div>
         <div class="chips" id="roundChips"></div>
@@ -135,6 +156,7 @@
           <div class="hint">처음 1번만 발급해서 붙여넣기 — 내 브라우저에만 저장됨</div>
         </div>
         <div class="hint">토큰으로 GitHub REST API를 브라우저에서 바로 호출해 파일 읽기·커밋·Actions 로그·APK 아티팩트 다운로드를 해요. 토큰은 이 브라우저에만 저장돼요.</div>
+        <div class="hint" id="ghRateHint">GitHub API 호출 한도: 아직 호출 기록이 없어요 (시간당 5,000회 · 남은 양은 요청마다 갱신)</div>
         <label class="field-label" for="setGhRepo">저장소</label>
         <div class="row">
           <select class="field" id="setGhRepo" aria-label="저장소 선택"></select>
@@ -199,7 +221,7 @@
       </div>
       <div class="sec">
         <div class="sec-title">정보</div>
-        <div class="about-row">Code Studio <b id="aboutVersion">v1.3.1</b> · 오프라인 캐시(PWA) · 자동 업데이트</div>
+        <div class="about-row">Code Studio <b id="aboutVersion">v1.3.2</b> · 오프라인 캐시(PWA) · 자동 업데이트</div>
         <div class="row"><button class="btn-ghost" id="btnCheckUpdate" type="button">업데이트 확인</button><span class="hint" id="updateStatus"></span></div>
       </div>
     </div>
@@ -277,6 +299,9 @@
       </button>
     </div>
     <button class="btn-primary wide" id="btnDrawerNew" type="button">＋ 새 대화</button>
+    <div class="hist-search-wrap">
+      <input class="field" id="histSearch" type="search" placeholder="대화 검색 (제목 · 내용)" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="대화 검색">
+    </div>
     <div class="chips" id="histFilter">
       <button class="chip on" type="button" data-histfilter="all">모두</button>
       <button class="chip" type="button" data-histfilter="repo">이 저장소</button>
@@ -505,11 +530,11 @@
 
 <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
 
-<script src="./presets.js?v=1.3.1"></script>
-<script src="./markdown.js?v=1.3.1"></script>
-<script src="./templates.js?v=1.3.1"></script>
-<script src="./github.js?v=1.3.1"></script>
-<script src="./venice-media.js?v=1.3.1"></script>
-<script src="./app.js?v=1.3.1"></script>
+<script src="./presets.js?v=1.3.2"></script>
+<script src="./markdown.js?v=1.3.2"></script>
+<script src="./templates.js?v=1.3.2"></script>
+<script src="./github.js?v=1.3.2"></script>
+<script src="./venice-media.js?v=1.3.2"></script>
+<script src="./app.js?v=1.3.2"></script>
 </body>
 </html>

@@ -1,19 +1,19 @@
-/* Code Studio PWA 서비스 워커 v1.3.1
+/* Code Studio PWA 서비스 워커 v1.3.2
  * - 앱 껍데기(상대경로)만 캐시해서 오프라인에서도 열린다
  * - LLM API · GitHub API · Venice 이미지/영상 API 같은 외부 요청은 절대 캐시하지 않는다
  * - 새 버전이 설치되면 대기(waiting)하고, 페이지가 버전 시트를 띄워 SKIP_WAITING을 보내면 활성화된다 */
-const VERSION = 'v1.3.1';
+const VERSION = 'v1.3.2';
 const CACHE = 'code-studio-' + VERSION;
 const SHELL = [
   './',
   './index.html',
-  './styles.css?v=1.3.1',
-  './presets.js?v=1.3.1',
-  './markdown.js?v=1.3.1',
-  './templates.js?v=1.3.1',
-  './github.js?v=1.3.1',
-  './venice-media.js?v=1.3.1',
-  './app.js?v=1.3.1',
+  './styles.css?v=1.3.2',
+  './presets.js?v=1.3.2',
+  './markdown.js?v=1.3.2',
+  './templates.js?v=1.3.2',
+  './github.js?v=1.3.2',
+  './venice-media.js?v=1.3.2',
+  './app.js?v=1.3.2',
   './manifest.webmanifest',
   './icon-192.png',
   './icon-512.png',

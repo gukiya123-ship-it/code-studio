@@ -1,4 +1,4 @@
-/* Code Studio v1.3.1 — 새 앱 템플릿 (PWA 웹앱 · 안드로이드 APK · APK+Drive 워크플로)
+/* Code Studio v1.3.2 — 새 앱 템플릿 (PWA 웹앱 · 안드로이드 APK · APK+Drive 워크플로)
  * 여기에는 어떤 비밀값도 없다. 시크릿은 이름 규약만 문서/워크플로에 적고 실제 값은 사용자가 GitHub에 설정한다. */
 (function (global) {
   'use strict';
@@ -43,7 +43,7 @@
       '',
       descText,
       '',
-      'Code Studio v1.3.1의 **PWA 웹앱 템플릿**으로 만든 저장소예요.',
+      'Code Studio v1.3.2의 **PWA 웹앱 템플릿**으로 만든 저장소예요.',
       '',
       '## 들어 있는 것',
       '- `index.html` · `styles.css` · `app.js` — 카운터 시작 화면 (상대경로)',
@@ -160,7 +160,7 @@
     ].join('\n');
 
     var appJs = [
-      '/* ' + name + ' — 시작 앱 (Code Studio v1.3.1 PWA 템플릿) */',
+      '/* ' + name + ' — 시작 앱 (Code Studio v1.3.2 PWA 템플릿) */',
       '(function () {',
       "  'use strict';",
       '',
@@ -282,7 +282,7 @@
   function workflow(name) {
     var appName = String(name || 'app').replace(/[^A-Za-z0-9._-]/g, '-');
     return [
-      '# ' + appName + ' — APK 빌드 + Google Drive 자동 업로드 (Code Studio v1.3.1 템플릿)',
+      '# ' + appName + ' — APK 빌드 + Google Drive 자동 업로드 (Code Studio v1.3.2 템플릿)',
       '#',
       '# · 고정 서명키 (GitHub Secrets · OpenPhoneUse와 같은 이름 규약):',
       '#     RELEASE_KEYSTORE_BASE64, RELEASE_STORE_PASSWORD, RELEASE_KEY_ALIAS, RELEASE_KEY_PASSWORD',
@@ -415,7 +415,7 @@
       '',
       descText,
       '',
-      'Code Studio v1.3.1의 **안드로이드 APK 템플릿**으로 만든 저장소예요. 최소 Android WebView 프로젝트 + GitHub Actions 빌드 워크플로가 들어 있어요.',
+      'Code Studio v1.3.2의 **안드로이드 APK 템플릿**으로 만든 저장소예요. 최소 Android WebView 프로젝트 + GitHub Actions 빌드 워크플로가 들어 있어요.',
       '',
       '## 들어 있는 것',
       '- `app/` — Android WebView 시작 프로젝트 (`app/src/main/assets/index.html`을 고치면 앱 화면이 바뀌어요)',

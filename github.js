@@ -5,6 +5,63 @@
 
   var DEFAULT_API = 'https://api.github.com';
 
+  /* v1.3.2: GitHub API 호출 한도(x-ratelimit-*) 추적 · 403/429 한도 초과 한국어 안내 */
+  var rateState = { limit: 0, remaining: 0, reset: 0, updatedAt: 0, exceeded: false };
+  var rateListener = null;
+  function setRateListener(fn) { rateListener = typeof fn === 'function' ? fn : null; }
+  function getRate() { return { limit: rateState.limit, remaining: rateState.remaining, reset: rateState.reset, updatedAt: rateState.updatedAt, exceeded: rateState.exceeded }; }
+  function readRateHeaders(headers) {
+    var out = { limit: null, remaining: null, reset: null };
+    if (!headers || !headers.get) return out;
+    var l = headers.get('x-ratelimit-limit'); if (l != null && l !== '') out.limit = Number(l);
+    var r = headers.get('x-ratelimit-remaining'); if (r != null && r !== '') out.remaining = Number(r);
+    var s = headers.get('x-ratelimit-reset'); if (s != null && s !== '') out.reset = Number(s);
+    return out;
+  }
+  function noteRate(res, exceeded) {
+    var h = readRateHeaders(res && res.headers);
+    if (h.remaining == null && h.limit == null && h.reset == null) return h;
+    if (h.remaining != null && isFinite(h.remaining)) rateState.remaining = h.remaining;
+    if (h.limit != null && isFinite(h.limit)) rateState.limit = h.limit;
+    if (h.reset != null && isFinite(h.reset)) rateState.reset = h.reset;
+    rateState.updatedAt = Date.now();
+    rateState.exceeded = !!exceeded;
+    if (rateListener) { try { rateListener(getRate()); } catch (e) {} }
+    return h;
+  }
+  function fmtClock(resetSec) {
+    try {
+      var d = new Date(resetSec * 1000);
+      return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+    } catch (e) { return ''; }
+  }
+  /* 한도 초과(403/429) 안내 문구: 몇 분 뒤 · 리셋 시각을 한국어로 정확히 */
+  function rateLimitKorean(resetSec, secondary) {
+    var now = Date.now();
+    var resetMs = (resetSec && isFinite(resetSec)) ? Number(resetSec) * 1000 : 0;
+    if (!resetMs) {
+      return 'GitHub API 보조 호출 한도에 걸렸어요. 보통 몇 분(최대 1시간) 뒤 풀려요. 잠시 후 다시 시도해 주세요.';
+    }
+    var mins = Math.max(0, Math.ceil((resetMs - now) / 60000));
+    var clock = fmtClock(resetSec);
+    if (mins <= 0) return 'GitHub API 호출 한도가 곧 리셋돼요 (리셋 시각 ' + clock + '). 그때 바로 다시 시도할 수 있어요.';
+    if (mins < 1) return 'GitHub API 호출 한도 초과 — 1분 안에 풀려요 (리셋 시각 ' + clock + '). 잠시 후 다시 시도해 주세요.';
+    return 'GitHub API 호출 한도 초과 — 약 ' + mins + '분 뒤 (리셋 시각 ' + clock + ')에 풀려요. 그때까지 기다렸다가 다시 시도해 주세요.';
+  }
+  function rateError(status, headers, data, text) {
+    var h = readRateHeaders(headers);
+    var msg = String((data && data.message) || text || '');
+    var secondary = /secondary rate limit/i.test(msg);
+    var limited = status === 429 || (status === 403 && (h.remaining === 0 || /rate limit|abuse/i.test(msg)));
+    if (!limited) return null;
+    var err = new Error(rateLimitKorean(h.reset, secondary));
+    err.status = status;
+    err.rateLimit = true;
+    err.rateReset = h.reset || 0;
+    err.rateRemaining = h.remaining;
+    return err;
+  }
+
   function cfgOf(cfg) {
     return {
       pat: (cfg && cfg.pat ? String(cfg.pat) : '').trim(),
@@ -47,10 +104,14 @@
     var data = null;
     if (text) { try { data = JSON.parse(text); } catch (e) { data = text; } }
     if (!res.ok) {
+      noteRate(res, res.status === 403 || res.status === 429);
+      var rerr = rateError(res.status, res.headers, data, text);
+      if (rerr) throw rerr;
       var err = new Error(errMessageOf(res.status, data, res.statusText));
       err.status = res.status;
       throw err;
     }
+    noteRate(res, false);
     return data;
   }
 
@@ -68,8 +129,12 @@
     if (!res.ok) {
       var t = await res.text();
       var d = null; try { d = JSON.parse(t); } catch (e) {}
+      noteRate(res, res.status === 403 || res.status === 429);
+      var rerr2 = rateError(res.status, res.headers, d, t);
+      if (rerr2) throw rerr2;
       throw new Error(errMessageOf(res.status, d || t, res.statusText));
     }
+    noteRate(res, false);
     return await res.text();
   }
 
@@ -213,6 +278,36 @@
       commit: (res && res.commit && res.commit.sha) || '',
       html_url: (res && res.commit && res.commit.html_url) || '',
       bytes: new TextEncoder().encode(args.content).length
+    };
+  }
+
+  /* ── v1.3.2 도구: 파일 삭제(커밋) ────────────────────── */
+  async function deleteFile(cfg, args) {
+    args = args || {};
+    var repo = repoArg(args.repo, cfg && cfg.repo);
+    var path = String(args.path || '').replace(/^\/+/, '').trim();
+    if (!path) throw new Error('삭제할 파일 경로(path)가 필요해요.');
+    var message = String(args.message || '').trim() || ('Delete ' + path);
+    var branch = String(args.branch || '').trim();
+    if (!branch) {
+      try {
+        var repoInfo = await api(cfg, '/repos/' + repo);
+        branch = repoInfo.default_branch || 'main';
+      } catch (e) { branch = 'main'; }
+    }
+    var sha = args.sha ? String(args.sha) : '';
+    if (!sha) {
+      var cur = await api(cfg, '/repos/' + repo + '/contents/' + encPath(path) + '?ref=' + encodeURIComponent(branch));
+      if (!cur || Array.isArray(cur) || !cur.sha) throw new Error('삭제할 파일을 찾지 못했어요: ' + path);
+      sha = cur.sha;
+    }
+    var res = await api(cfg, '/repos/' + repo + '/contents/' + encPath(path), {
+      method: 'DELETE', body: { message: message, sha: sha, branch: branch }
+    });
+    return {
+      ok: true, repo: repo, path: path, branch: branch, deleted: true,
+      commit: (res && res.commit && res.commit.sha) || '',
+      html_url: (res && res.commit && res.commit.html_url) || ''
     };
   }
 
@@ -671,6 +766,10 @@
     listFiles: listFiles,
     readFile: readFile,
     writeFile: writeFile,
+    deleteFile: deleteFile,
+    getRate: getRate,
+    setRateListener: setRateListener,
+    rateLimitKorean: rateLimitKorean,
     listWorkflows: listWorkflows,
     listRuns: listRuns,
     listCommits: listCommits,

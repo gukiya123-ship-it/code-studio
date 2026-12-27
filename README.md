@@ -1,9 +1,28 @@
-# Code Studio (v1.3.1)
+# Code Studio (v1.3.2)
 
-폰에서 GitHub 저장소를 읽고, 고치고, 커밋하고, GitHub Actions 빌드·에러 로그·아티팩트(APK) 다운로드까지 하는 AI 코딩 PWA(설치형 웹앱)예요. v1.2.0부터 Venice **이미지 생성·편집**과 **영상 생성(견적 → 확인 → 폴링)**·**영상 업로드 프레임 인식**이, v1.3.0부터 **새 앱 원클릭 생성(PWA·APK)·인앱 미리보기·부분 수정(patch_file)·백업/복원·음성 받아쓰기·저장소 검색·Codespaces**가, v1.3.1부터 **라운드 무제한(기본)·작업 중 추가 지시(스티어링)·답변 강화·작업 기록 접기·반복 탐색 방지·patch_file 매칭 보강**이 들어 있어요.
+폰에서 GitHub 저장소를 읽고, 고치고, 커밋하고, GitHub Actions 빌드·에러 로그·아티팩트(APK) 다운로드까지 하는 AI 코딩 PWA(설치형 웹앱)예요. v1.2.0부터 Venice **이미지 생성·편집**과 **영상 생성(견적 → 확인 → 폴링)**·**영상 업로드 프레임 인식**이, v1.3.0부터 **새 앱 원클릭 생성(PWA·APK)·인앱 미리보기·부분 수정(patch_file)·백업/복원·음성 받아쓰기·저장소 검색·Codespaces**가, v1.3.1부터 **라운드 무제한(기본)·작업 중 추가 지시(스티어링)·답변 강화·작업 기록 접기·반복 탐색 방지·patch_file 매칭 보강**이, v1.3.2부터 **추론 강도(reasoning_effort) 조절·temperature·생각 과정 접힘 표시·잘림 감지+이어서 쓰기·일시 오류 자동 재시도·stream_options usage 수집·다시 생성/질문 수정/대화 검색·입력 임시저장·파일 삭제 도구·GitHub 호출 한도 안내·오프라인 배너**가 들어 있어요.
 
 - 라이브: https://gukiya123-ship-it.github.io/code-studio/
 - 순수 검정/다크 모드 · 390×844 모바일 기준 · 오프라인 캐시(PWA) · 자동 업데이트(버전 시트)
+
+## v1.3.2 추가 기능
+
+- **추론 강도(`reasoning_effort`) 조절** — 설정 › 모델 아래와 상단 모델 시트(모델 이름 아래 `추론 · 높음 (high)`)에서 칩 한 탭으로 바꿔요. `settings.reasoningEffort`에 저장되고, 현재 프리셋·모델이 지원하는 값만 칩으로 보여 줘요(2026-12-27 실측).
+  - `Venice` — `deepseek-v4-1-flash-1214-unrestricted`·`obliteratus-kimi-k3-1-pro`: `none`·`low`·`high`·`max` (기본 `high`) / `glm-5-3-flash-uncensored`·`abliteration-abliterated-model-large-v2`: `low`·`high`·`max` (`none` 미지원) / `Auto`: 두 모델 공통값 `none`·`low`·`high`·`max`
+  - `UnoRouter`·`APIMaster` (`gpt-6.3-astra`·`gpt-6.2-sol`): `low`·`medium`·`high`·`xhigh` (`none`·`max`·`light` 미전송 — `light`는 400)
+  - `Custom`: `기본값(미전송)`·`none`·`low`·`medium`·`high`·`xhigh`·`max` 전체
+  - 선택값이 `default`(기본값)면 `body.reasoning_effort`를 보내지 않고, 모델을 바꿔 지원하지 않는 값이 되면 가장 가까운 허용값으로 자동 매핑해 화면에도 실제 적용값을 표시해요(예: deepseek `none` → glm `low`, Venice `max` → UnoRouter `xhigh`, 저장본의 `light` → `low`).
+- **`temperature` 조절** — 설정 › `temperature`: 슬라이더(0.0~1.5) + 빠른 칩(`기본`, `코딩 0.2`, `균형 0.7`, `창작 1.0`). `기본값`이면 `body.temperature`를 보내지 않고, 숫자면 그대로 전송해요. 백업 내보내기/복원에 포함.
+- **생각 과정 접힘 표시(`reasoning_content`)** — SSE `delta.reasoning_content`(비스트리밍 `message.reasoning_content`)를 본문과 분리해 답변 위 `<details class="thinking">`에 실시간 표시해요. 스트리밍 중엔 펼쳐 `생각 중…`, 완료되면 `생각 과정`으로 자동 접혀요. API 히스토리 재전송에는 `reasoning_content`를 넣지 않고(`role`·`content`·`tool_calls`만), 세션 저장·새로고침·백업/복원에도 안전하게 유지돼요.
+- **`finish_reason === 'length'` 잘림 감지 + `이어서 쓰기`** — 응답이 max_tokens에서 잘리면 `응답이 max_tokens 한도에서 잘렸어요.` 안내와 `이어서 쓰기` 버튼을 띄워요. 누르면 `이전 응답이 중간에 잘렸어. 마지막 문장 바로 다음부터 중복 없이 이어서 써 줘.` 요청으로 이어 받아요.
+- **일시 오류 자동 재시도** — 첫 본문/도구 호출 전 `HTTP 429 / 502 / 503`이면 지수 백오프(1초 → 2초)로 최대 2회 자동 재시도해요. 상태줄에 `일시 오류 재시도 중 (1/2)…` 표시, `■ 중단`을 누르면 즉시 취소.
+- **스트리밍 사용량 수집(`stream_options`)** — 요청에 `stream_options: { include_usage: true }`를 넣고 마지막 빈 `choices: []` 청크의 `usage`까지 파싱해 비용·토큰 집계에 반영해요. 서버가 `stream_options` 미지원 `400`을 주면 그 파라미터만 빼고 1회 폴백 재시도해요.
+- **채팅 편의 3종** — ① 마지막 assistant 답변(도구 흐름 이전 최종 답변 포함) 아래 `↻ 다시 생성`(같은 직전 질문으로 재생성) ② user 말풍선 `✎ 질문 수정`(편집 → 해당 지점 이후 메시지를 정리하고 수정된 내용으로 재전송) ③ 대화 목록 드로어 상단 `대화 검색`(제목·메시지 본문 실시간 필터).
+- **작성 중 입력 자동 임시저장** — `#input` 입력을 디바운스(300ms)로 `localStorage` `cs.draft.v1`(`text`·`sessionId`·`updatedAt`)에 저장해요. 새로고침·재실행 시 자동 복원, 전송하면 삭제, 입력창을 비워도 삭제돼요(키·토큰 아님).
+- **파일 삭제 도구 `gh_delete_file`** — `DELETE /repos/{owner}/{repo}/contents/{path}`(현재 SHA 조회 후 삭제, 히스토리 유지). `커밋 전 확인`이 켜져 있으면 빨간 `⚠ 삭제 전 확인` 카드(`삭제하기`/`취소`)를 띄우고, 꺼져 있으면 바로 삭제해요. 실행 뒤 `turnCache` 초기화.
+- **GitHub API 호출 한도(`x-ratelimit`) 안내** — 응답 헤더 `x-ratelimit-limit/remaining/reset`을 읽어 추적하고, 설정 GitHub 섹션·GitHub 시트 상태줄에 남은 양·리셋 시각을 표시해요. 잔여 `≤ 100`이면 ⚠ 경고. `403/429` 한도 초과 시 “GitHub API 호출 한도 초과 — 약 N분 뒤 (리셋 시각 HH:MM)에 풀려요…”로 한국어 안내해요.
+- **오프라인 상태 배너** — `online`/`offline` 이벤트를 감지해 상단 얇은 배너(`오프라인 상태예요. 연결되면 다시 보낼 수 있어요.`)를 띄우고 연결이 돌아오면 자동으로 숨겨요.
+- **하위호환** — `localStorage` 키(`codeStudio.settings.v1`·`sessions.v1`·`usage.v1`·`projects.v1`)와 기존 API 키·PAT는 그대로 유지돼요. `settings.reasoningEffort`가 없는 예전 저장본은 프리셋 기본값(Venice·UnoRouter·APIMaster `high`, Custom `default`), `temperature`는 `default`(미전송)로 자동 처리해요.
 
 ## v1.3.1 추가 기능
 
@@ -87,11 +106,11 @@
    - `Custom` — Base URL·모델 ID 직접 입력
 2. **GitHub 연동** (Personal Access Token은 `localStorage`에만 저장)
    - 토큰 발급 바로가기: `https://github.com/settings/tokens/new?scopes=repo,workflow&description=code-studio`
-   - AI 도구(function calling): `gh_list_repos`, `gh_list_files`, `gh_read_file`, `gh_write_file`, `gh_list_workflows`, `gh_get_run_logs`, `search_repo`, `read_file_range`, `patch_file`
+   - AI 도구(function calling): `gh_list_repos`, `gh_list_files`, `gh_read_file`, `gh_write_file`, `gh_list_workflows`, `gh_get_run_logs`, `search_repo`, `read_file_range`, `patch_file`, `gh_delete_file`
      - 커밋 전 확인(diff) 토글 · 승인/취소 · 에이전트 루프(라운드 한도 기본 무제한, 설정에서 8/15/25/50 선택) · 중간 중단 · 작업 중 추가 지시(스티어링) · 작업 기록 접기 · 반복 읽기 캐시/힌트
      - API 키·PAT·`sk-…`·개인키가 파일 내용에 있으면 커밋 차단(`patch_file`은 바뀐 최종 내용 기준)
    - 직접 버튼: GitHub 시트의 파일 보기/편집 커밋, Actions 워크플로·실행 목록, 빌드 로그 요약, **아티팩트(APK 등) 다운로드**, **Release 페이지 바로가기**, **새 앱 만들기·미리보기·Pages 상태 확인·워크플로 추가·Codespaces 열기**
-3. **채팅** — 스트리밍 응답(SSE), Markdown/코드블록 복사, tool/diff 카드, 대화 히스토리 저장, 커스텀 시스템 프롬프트
+3. **채팅** — 스트리밍 응답(SSE), Markdown/코드블록 복사, tool/diff 카드, 대화 히스토리 저장, 커스텀 시스템 프롬프트, 추론 강도·temperature, 생각 과정 접힘, 잘림 이어쓰기, 자동 재시도, 다시 생성·질문 수정·대화 검색, 입력 임시저장
 
 ## 파일
 
@@ -101,7 +120,7 @@
 | `styles.css` | 검정/다크 테마 |
 | `presets.js` | 프리셋·기본 시스템 프롬프트·버전 |
 | `markdown.js` | Markdown 렌더 + 줄 diff |
-| `templates.js` | v1.3.1 새 앱 템플릿(PWA · APK · APK+Drive 워크플로) |
+| `templates.js` | v1.3.2 새 앱 템플릿(PWA · APK · APK+Drive 워크플로) |
 | `github.js` | GitHub REST API 클라이언트(저장소 생성 · Pages · 트리 검색 · 줄 범위 · 부분 수정 치환) |
 | `app.js` | UI·저장소·스트리밍·에이전트 루프 |
 | `sw.js` / `manifest.webmanifest` | PWA 캐시·오프라인·업데이트 |

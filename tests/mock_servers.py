@@ -25,6 +25,8 @@ LLM_LOG = []
 GH_LOG = []
 MEDIA_LOG = []  # v1.2.0: Venice 이미지/영상 목 호출 기록
 VIDEO_QUEUE = {}
+RETRY_COUNTS = {}   # v1.3.2: 429/502/503 자동 재시도 시나리오용 요청 카운터
+GH_RATE = {'limit': 5000, 'remaining': 4999}  # v1.3.2: GitHub x-ratelimit 목 헤더
 VIDEO_BYTES = b'\x1aE\xdf\xa3\x9f\x42\x86\x81\x01' + b'\x00' * 64  # e2e가 실제 webm 바이트로 교체한다
 VIDEO_RATES = {
     'longcat-distilled-text-to-video': 0.018, 'longcat-distilled-image-to-video': 0.018,
@@ -50,6 +52,7 @@ def cors_headers(h):
     h.send_header('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-GitHub-Api-Version, Accept')
     h.send_header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
     h.send_header('Access-Control-Max-Age', '600')
+    h.send_header('Access-Control-Expose-Headers', 'x-ratelimit-limit, x-ratelimit-remaining, x-ratelimit-reset, Content-Disposition')
 
 
 class BaseHandler(BaseHTTPRequestHandler):
@@ -123,6 +126,7 @@ class StaticHandler(BaseHandler):
                 GH_LOG.clear()
                 MEDIA_LOG.clear()
                 VIDEO_QUEUE.clear()
+                RETRY_COUNTS.clear()
             self._json(200, {'ok': True})
             return
         self._json(404, {'message': 'not found'})
@@ -240,9 +244,9 @@ class LlmHandler(BaseHandler):
                     last_user = raw or ''
                 last_user_idx = idx
                 break
-        with LOCK:
-            LLM_LOG.append({
+        entry = {
                 'path': path,
+                'status': 200,
                 'model': req.get('model'),
                 'auth': self.headers.get('Authorization', ''),
                 'stream': req.get('stream'),
@@ -250,6 +254,11 @@ class LlmHandler(BaseHandler):
                 'tool_choice': req.get('tool_choice'),
                 'max_tokens': req.get('max_tokens'),
                 'venice_parameters': req.get('venice_parameters'),
+                'reasoning_effort': req.get('reasoning_effort'),
+                'temperature': req.get('temperature'),
+                'stream_options': req.get('stream_options'),
+                'has_reasoning_field': any(('reasoning_content' in m or 'reasoning' in m) for m in messages),
+                'msg_keys': [sorted(m.keys()) for m in messages],
                 'message_count': len(messages),
                 'last_user_images': last_user_images,
                 'last_image_prefix': last_image_prefix,
@@ -257,7 +266,39 @@ class LlmHandler(BaseHandler):
                 'system_tail': (messages[0].get('content', '') if messages and isinstance(messages[0].get('content'), str) else '')[-500:],
                 'messages': [{'role': m.get('role'), 'content': (m.get('content') or '')[:200] if isinstance(m.get('content'), str) else '',
                               'tool_calls': [c.get('function', {}).get('name') for c in (m.get('tool_calls') or [])]} for m in messages],
-            })
+        }
+        with LOCK:
+            LLM_LOG.append(entry)
+        # ── v1.3.2 목 전용 오류 시나리오 ──
+        # 1) light는 실제 UnoRouter에서 400이 나는 값 — 앱이 절대 보내지 않아야 한다
+        if req.get('reasoning_effort') == 'light':
+            entry['status'] = 400
+            self._json(400, {'error': {'message': 'invalid reasoning_effort: light'}})
+            return
+        # 2) stream_options 미지원 400 → 앱이 이 파라미터만 빼고 1회 폴백
+        if 'AGENT: reject stream options' in last_user and req.get('stream_options') is not None:
+            entry['status'] = 400
+            self._json(400, {'error': {'message': 'Unrecognized request argument supplied: stream_options'}})
+            return
+        # 3) 429/502/503 자동 재시도 (1s → 2s × 2회)
+        if 'AGENT: retry' in last_user:
+            rkey = 'retry429' if 'AGENT: retry 429' in last_user else ('retryfail' if 'AGENT: retry fail' in last_user else 'retryabort')
+            with LOCK:
+                RETRY_COUNTS[rkey] = RETRY_COUNTS.get(rkey, 0) + 1
+                rn = RETRY_COUNTS[rkey]
+            if rkey == 'retry429':
+                if rn == 1:
+                    entry['status'] = 429
+                    self._json(429, {'error': {'message': 'Rate limit exceeded. Try again shortly.'}})
+                    return
+                if rn == 2:
+                    entry['status'] = 502
+                    self._json(502, {'error': {'message': 'Bad gateway'}})
+                    return
+            else:
+                entry['status'] = 503
+                self._json(503, {'error': {'message': 'Service temporarily unavailable'}})
+                return
         # 이번 사용자 턴에서 오간 도구 결과만 센다 (이전 턴의 tool 메시지는 제외)
         tool_msgs = [m for m in messages[last_user_idx + 1:] if m.get('role') == 'tool']
         tool_count = len(tool_msgs)
@@ -302,10 +343,17 @@ class LlmHandler(BaseHandler):
                 return
 
             text, calls = self._scenario(last_user, tool_count, last_tool, last_user_images)
+            cut_length = ('AGENT: cut length' in last_user) and ('이전 응답이 중간에 잘렸어' not in last_user) and not calls
+            think_now = ('AGENT: think' in last_user) and tool_count == 0
             slow_tool = ('AGENT: steer slow' in last_user) and tool_count == 0
             slow_final = ('AGENT: steer final' in last_user) and tool_count == 1
             if slow_tool and calls:
                 time.sleep(1.2)  # e2e가 작업 중 추가 지시를 보낼 시간을 준다
+            if think_now:
+                # v1.3.2: 생각 과정(reasoning_content) 청크를 본문과 분리해 흘려보낸다
+                for rc in ['질문을 ', '천천히 읽고 ', '핵심을 ', '정리해 볼게. ', '답은 42야.']:
+                    w(sse_event({'choices': [{'index': 0, 'delta': {'reasoning_content': rc}}]}))
+                    time.sleep(0.12)
             if calls:
                 for i, c in enumerate(calls):
                     # 이름/ID 먼저, 인자(arguments)는 두 조각으로 나눠 보내 누적 파싱을 검증한다
@@ -326,7 +374,7 @@ class LlmHandler(BaseHandler):
                 for p in parts:
                     w(sse_event({'choices': [{'index': 0, 'delta': {'content': p}}]}))
                     time.sleep(0.28 if slow_final else 0.015)
-                w(sse_event({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]}))
+                w(sse_event({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'length' if cut_length else 'stop'}]}))
                 w(sse_event(usage_chunk))
                 w('data: [DONE]\n\n')
             self.wfile.write(b'0\r\n\r\n')
@@ -336,6 +384,45 @@ class LlmHandler(BaseHandler):
             return
 
     def _scenario(self, last_user, tool_count, last_tool, last_user_images=0):
+        # ── v1.3.2 시나리오 ──
+        if '이전 응답이 중간에 잘렸어' in last_user:
+            return ' 이어서 마저 쓴 두 번째 문단이에요.', []
+        if 'AGENT: retry 429' in last_user:
+            return '재시도 끝에 성공했어요. 429 → 502 → 200 순서로 통과했어요.', []
+        if 'AGENT: reject stream options' in last_user:
+            return 'stream_options 없이도 스트리밍 성공했어요.', []
+        if 'AGENT: think' in last_user:
+            if tool_count == 0:
+                return '생각 과정을 거쳐 고른 답은 42예요.', []
+            return '두 번째 질문에도 답했어요.', []
+        if 'AGENT: cut length' in last_user:
+            if '이전 응답이 중간에 잘렸어' in last_user:
+                return ' 이어서 마저 쓴 두 번째 문단이에요.', []
+            return '첫 문단을 쓰다가 여기서 max_tokens 한도에 걸려 끊겼어요.', []
+        if 'AGENT: delete file' in last_user:
+            # 읽기 → 삭제(승인 대기) → 삭제 뒤 같은 파일 다시 읽기(캐시 초기화 확인) → 최종 답변
+            if tool_count == 0:
+                return '', [{'id': 'call_del_r1', 'type': 'function', 'function': {'name': 'gh_read_file', 'arguments': json.dumps({
+                    'path': 'README.md'})}}]
+            if tool_count == 1:
+                return '', [{'id': 'call_del_1', 'type': 'function', 'function': {'name': 'gh_delete_file', 'arguments': json.dumps({
+                    'path': 'src/app.js', 'message': 'chore: remove app.js'})}}]
+            if tool_count == 2:
+                return '', [{'id': 'call_del_r2', 'type': 'function', 'function': {'name': 'gh_read_file', 'arguments': json.dumps({
+                    'path': 'README.md'})}}]
+            return 'src/app.js를 삭제 커밋했어요.', []
+        if 'AGENT: delete cancel' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_del_c1', 'type': 'function', 'function': {'name': 'gh_delete_file', 'arguments': json.dumps({
+                    'path': 'README.md', 'message': 'chore: remove readme (cancel test)'})}}]
+            if 'cancelled' in last_tool or '취소' in last_tool:
+                return '삭제를 취소했어요. 파일은 그대로예요.', []
+            return 'README.md를 삭제 커밋했어요.', []
+        if 'AGENT: delete direct' in last_user:
+            if tool_count == 0:
+                return '', [{'id': 'call_del_2', 'type': 'function', 'function': {'name': 'gh_delete_file', 'arguments': json.dumps({
+                    'path': 'README.md', 'message': 'chore: remove readme'})}}]
+            return '확인 없이 README.md를 바로 삭제 커밋했어요.', []
         if 'AGENT: autofix' in last_user:
             if tool_count == 0:
                 return '', [{'id': 'call_af_logs1', 'type': 'function', 'function': {'name': 'gh_get_run_logs', 'arguments': '{}'}}]
@@ -636,6 +723,14 @@ def _tree_payload(repo):
 
 
 class GhHandler(BaseHandler):
+    def _send(self, code, body=b'', ctype='application/json; charset=utf-8', extra=None):
+        ex = dict(extra or {})
+        low = 'lowrate' in getattr(self, 'path', '')
+        ex.setdefault('x-ratelimit-limit', str(GH_RATE['limit']))
+        ex.setdefault('x-ratelimit-remaining', '42' if low else str(GH_RATE['remaining']))
+        ex.setdefault('x-ratelimit-reset', str(int(time.time()) + 600))
+        super()._send(code, body, ctype, ex)
+
     def _log(self, method, path, extra=None):
         with LOCK:
             GH_LOG.append({'method': method, 'path': path, 'auth': self.headers.get('Authorization', ''), **(extra or {})})
@@ -653,6 +748,15 @@ class GhHandler(BaseHandler):
         u = urlparse(self.path)
         path = u.path
         self._log('GET', path)
+        # v1.3.2: 한도 초과(403) · 잔여 적음(42) 테스트용 목 저장소
+        if path.startswith('/repos/gukiya123-ship-it/ratelimited'):
+            self._send(403, json.dumps({'message': 'API rate limit exceeded for user ID 12345.'}),
+                       'application/json; charset=utf-8',
+                       {'x-ratelimit-remaining': '0', 'x-ratelimit-reset': str(int(time.time()) + 180)})
+            return
+        if path == '/repos/gukiya123-ship-it/lowrate':
+            self._json(200, {'full_name': 'gukiya123-ship-it/lowrate', 'private': False, 'default_branch': 'main'})
+            return
         if path.startswith('/pages/'):
             # Pages 라이브 URL 목 (앱의 URL 상태 체크용 · CORS 허용)
             self._send(200, '<!doctype html><html><body><h1>live</h1><p>' + path + '</p></body></html>', 'text/html; charset=utf-8')
@@ -709,15 +813,20 @@ class GhHandler(BaseHandler):
                 self._json(404, {'message': 'Not Found'})
                 return
             if p == '':
-                self._json(200, [
-                    {'name': 'README.md', 'path': 'README.md', 'type': 'file', 'size': len(FILES['README.md'].encode()), 'sha': SHAS['README.md']},
-                    {'name': 'src', 'path': 'src', 'type': 'dir', 'size': 0, 'sha': 'sha-dir-src'},
-                ])
+                root_entries = []
+                dirs_seen = set()
+                for fp in sorted(FILES.keys()):
+                    if '/' in fp:
+                        d = fp.split('/', 1)[0]
+                        if d not in dirs_seen:
+                            dirs_seen.add(d)
+                            root_entries.append({'name': d, 'path': d, 'type': 'dir', 'size': 0, 'sha': 'sha-dir-' + d})
+                    else:
+                        root_entries.append({'name': fp, 'path': fp, 'type': 'file', 'size': len(FILES[fp].encode()), 'sha': SHAS.get(fp, 'sha')})
+                self._json(200, root_entries)
                 return
             if p == 'src':
-                self._json(200, [
-                    {'name': 'app.js', 'path': 'src/app.js', 'type': 'file', 'size': len(FILES['src/app.js'].encode()), 'sha': SHAS['src/app.js']},
-                ])
+                self._json(200, [{'name': fp.split('/', 1)[1], 'path': fp, 'type': 'file', 'size': len(FILES[fp].encode()), 'sha': SHAS.get(fp, 'sha')} for fp in sorted(FILES.keys()) if fp.startswith('src/')])
                 return
             if p in FILES:
                 content = FILES[p]
@@ -886,6 +995,43 @@ class GhHandler(BaseHandler):
             'content': {'name': os.path.basename(p), 'path': p, 'sha': new_sha, 'type': 'file'},
             'commit': {'sha': commit, 'html_url': 'https://github.com/%s/commit/%s' % (repo, commit)},
         })
+
+    def do_DELETE(self):
+        u = urlparse(self.path)
+        path = u.path
+        raw = self._body()
+        try:
+            body = json.loads(raw.decode('utf-8')) if raw else {}
+        except Exception:
+            self._json(400, {'message': 'bad json'})
+            return
+        m = re.match(r'^/repos/([^/]+/[^/]+)/contents/(.+)$', path)
+        if not m:
+            self._json(404, {'message': 'Not Found'})
+            return
+        repo, p = m.group(1), unquote(m.group(2))
+        self._log('DELETE', path, {'sha': body.get('sha'), 'branch': body.get('branch'), 'message': body.get('message')})
+        st = CREATED_REPOS.get(repo)
+        if st is not None:
+            if p not in st['files']:
+                self._json(404, {'message': 'Not Found'})
+                return
+            if body.get('sha') != st['shas'][p]:
+                self._json(409, {'message': '%s does not match %s' % (st['shas'][p], body.get('sha'))})
+                return
+            del st['files'][p]
+            del st['shas'][p]
+        else:
+            if p not in FILES:
+                self._json(404, {'message': 'Not Found'})
+                return
+            if body.get('sha') != SHAS[p]:
+                self._json(409, {'message': '%s does not match %s' % (SHAS[p], body.get('sha'))})
+                return
+            del FILES[p]
+            del SHAS[p]
+        commit = ''.join(random.choice('0123456789abcdef') for _ in range(40))
+        self._json(200, {'content': None, 'commit': {'sha': commit, 'html_url': 'https://github.com/%s/commit/%s' % (repo, commit)}})
 
     def do_POST(self):
         global HEAD_SHA
